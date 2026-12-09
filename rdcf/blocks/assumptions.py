@@ -51,6 +51,19 @@ Failure:   - MissingDataError if a fiscal year needed for an average lacks a req
            - RdcfError for an unknown override key, an invalid averaging window, cap_years not an
              integer in [0, 20], an unknown growth / profit metric, horizon not in {5, 10}, M outside
              [1, H] (fade on), fade not a bool, or an invalid target margin.
+Quarterly: fund.basis == "quarterly" (SPEC "Quarterly basis"): base revenue = TTM revenue (Fundamentals.ttm),
+           base_year = calendar year of the TTM end date (forecast year t labelled base_year + t),
+           Assumptions.basis = "quarterly", base_period_end = last quarter end. Ratios over the 8 flow quarters
+           (fund.quarters[1:]) are ratios of SUMS: ebit = ΣEBIT/ΣRev, tax = ΣTax/ΣPretax (same clamp),
+           da = ΣDA/ΣRev, capex = ΣCapex/ΣRev, nwc = mean(NWC at the 8 quarter ends)/(ΣRev/2),
+           fcf_margin = ΣFCFF_q/ΣRev with FCFF_q = EBIT_q(1−t) + DA_q − Capex_q − (NWC_q − NWC_q−1),
+           oe_margin = ΣNI/ΣRev. Base of G: revenue/ebit/oe = TTM actual; fcf = normalized 8Q FCFF margin
+           (computed, before any override) × TTM revenue, TTM actual FCFF in the SourceRef note and a flag.
+           yearly_ratios keeps the annual per-FY ratios and adds per-quarter display ratios keyed by quarter
+           end: q_ebit_margin, q_tax_rate, q_da_pct, q_capex_pct, q_nwc_pct (= NWC_q / (4 × Rev_q)),
+           q_fcf_margin, q_oe_margin. Historical 5y revenue CAGR (latest 10-K revenue), historical growth of
+           EBIT/FCF/OE and historical ROIC stay on the annual window. Annual basis: unchanged; a B2 note
+           "Quarterly data unavailable (...)" is copied into the flags.
 Spec:      SPEC.md sections "B3 assumptions" and "Metric modes, target margin and growth path settings".
 """
 from __future__ import annotations
@@ -165,9 +178,30 @@ def build(
             detail=f"[{COMPONENT_ID}] Need {averaging_years} fiscal years with complete data, have {len(years)}.",
         )
     window = years[-averaging_years:]
-    base_year = window[-1]
-    span = f"FY{window[0]}–FY{window[-1]}" if len(window) > 1 else f"FY{window[0]}"
+    ann_year = window[-1]                       # latest FY of the annual window (hist. growth, ROIC)
+    ann_span = f"FY{window[0]}–FY{window[-1]}" if len(window) > 1 else f"FY{window[0]}"
     flags: list[str] = []
+    quarterly = fund.basis == "quarterly"
+    if quarterly:
+        _check_quarterly(fund)
+        qs = list(fund.quarters[1:])            # the 8 flow quarters (fund.quarters[0] = balance for ΔNWC only)
+        base_end = fund.quarters[-1]
+        base_year = int(base_end[:4])           # year of the TTM end date; forecast year t = base_end + t years
+        span = f"8 quarters {qs[0]}..{qs[-1]}"
+        avg_desc = f"8-quarter sum ratio ({span})"
+        base_label = f"TTM to {base_end}"
+        flags.append(f"Quarterly basis: base = TTM to {base_end}; ratios = ratios of 8-quarter sums ({qs[0]}..{qs[-1]}); "
+                     f"historical growth and ROIC on annual 10-K data ({ann_span})")
+    else:
+        base_year = ann_year
+        span = ann_span
+        avg_desc = f"{averaging_years}y average {span}"
+        base_label = f"FY{base_year}"
+        rev_dp = fund.annual.get("revenue", {}).get(base_year)
+        base_end = rev_dp.source.period_end if rev_dp is not None else ""
+        why = next((n for n in fund.notes if n.startswith("Quarterly data unavailable")), None)
+        if why:
+            flags.append(why)
     needs_oe = profit_metric == "oe_margin" or growth_metric == "oe"
     needs_fcf = profit_metric == "fcf_margin" or growth_metric == "fcf"
 
@@ -186,13 +220,15 @@ def build(
             per_year[fy] = n / d
         yearly[name] = per_year
         averages[name] = None if undefined else sum(per_year.values()) / len(per_year)
+    if quarterly:
+        averages.update(_quarterly_ratios(fund, qs, yearly))
 
     def _derived(name: str, value: float, note: str = "", desc: Optional[str] = None) -> DataPoint:
         desc = desc or _RATIOS[name][2]
         return DataPoint(
             name=name, value=value, unit="rate",
             source=SourceRef(source="derived",
-                             description=f"{averaging_years}y average {span} of {desc}",
+                             description=f"{avg_desc} of {desc}",
                              note=note),
             fiscal_year=base_year,
         )
@@ -202,7 +238,7 @@ def build(
             return dp
         computed = None if dp is None else dp.value
         note = ("computed value n/a" if computed is None
-                else f"computed value {computed:.6f} ({averaging_years}y average {span}) replaced")
+                else f"computed value {computed:.6f} ({avg_desc}) replaced")
         new = DataPoint(
             name=name, value=float(overrides[name]), unit="rate",
             source=SourceRef(source="analyst override", description=f"{name} set by analyst", note=note),
@@ -228,29 +264,58 @@ def build(
             dp = _derived(name, avg)
         values[name] = _override(name, dp)
 
-    base_rev = fund.annual["revenue"][base_year]
+    base_rev = fund.ttm["revenue"] if quarterly else fund.annual["revenue"][base_year]
     tax_used = values["tax_rate"].value
 
     # ---- FCFF margin (needs NWC of the year before the window) ----
     fcff_y: dict[int, float] = {}
     fcf_dp: Optional[DataPoint] = None
+    fcf_desc = "FCFF / Revenue, FCFF = EBIT × (1 − tax used) + D&A − Capex − ΔNWC"
     try:
         for fy in window:
             fcff_y[fy] = fcff_actual(fund, fy, tax_used)
         yearly["fcf_margin"] = {fy: fcff_y[fy] / _value(fund, "revenue", fy) for fy in window}
-        fcf_dp = _derived("fcf_margin", sum(yearly["fcf_margin"].values()) / len(window),
-                          desc="FCFF / Revenue, FCFF = EBIT × (1 − tax used) + D&A − Capex − ΔNWC")
+        if not quarterly:
+            fcf_dp = _derived("fcf_margin", sum(yearly["fcf_margin"].values()) / len(window), desc=fcf_desc)
     except MissingDataError:
-        if needs_fcf:
+        if needs_fcf and not quarterly:
             raise
         fcff_y = {}
+    fcff_q: dict[str, float] = {}
+    ttm_fcff: Optional[float] = None
+    if quarterly:
+        fcff_q = {q: fcff_quarter(fund, q, prev, tax_used) for prev, q in zip(fund.quarters[:-1], fund.quarters[1:])}
+        q_rev = {q: _qvalue(fund, "revenue", q) for q in qs}
+        yearly["q_fcf_margin"] = {q: fcff_q[q] / q_rev[q] for q in qs}
+        ttm_fcff = sum(fcff_q[q] for q in qs[-4:])
+        margin = sum(fcff_q.values()) / sum(q_rev.values())
+        fcf_dp = _derived("fcf_margin", margin, desc="ΣFCFF / ΣRevenue, FCFF_q = EBIT_q × (1 − tax used) + D&A_q − "
+                                                     "Capex_q − (NWC_q − NWC_q−1)")
+        fcf_dp.source.note = (f"TTM actual FCFF to {base_end} = {ttm_fcff:,.1f} $mm (reference); normalized "
+                              f"= 8Q margin × TTM revenue = {margin * base_rev.value:,.1f} $mm")
+    fcf_computed = fcf_dp                       # before any analyst override (normalized FCFF base uses it)
     fcf_dp = _override("fcf_margin", fcf_dp)
 
     # ---- owner-earnings margin (≈ net income; maintenance capex assumed = D&A) ----
     ni_series = fund.annual.get("net_income", {})
     missing_ni = [fy for fy in window if ni_series.get(fy) is None]
     oe_dp: Optional[DataPoint] = None
-    if missing_ni:
+    if quarterly:
+        q_ni = fund.quarterly.get("net_income", {})
+        missing_q = [q for q in qs if q_ni.get(q) is None]
+        if not missing_ni:
+            yearly["oe_margin"] = {fy: float(ni_series[fy].value) / _value(fund, "revenue", fy) for fy in window}
+        if missing_q:
+            if needs_oe:
+                raise MissingDataError(
+                    "net income", ["us-gaap:" + c for c in NET_INCOME_CONCEPTS], None,
+                    detail=f"[{COMPONENT_ID}] Owner-earnings mode needs quarterly net income for every quarter of "
+                           f"the 8-quarter window ({span}); missing {', '.join(missing_q)}.")
+        else:
+            yearly["q_oe_margin"] = {q: float(q_ni[q].value) / _qvalue(fund, "revenue", q) for q in qs}
+            oe_dp = _derived("oe_margin", sum(float(q_ni[q].value) for q in qs) / sum(_qvalue(fund, "revenue", q) for q in qs),
+                             desc="ΣNet income / ΣRevenue (owner earnings ≈ net income; maintenance capex assumed = D&A)")
+    elif missing_ni:
         if needs_oe:
             raise MissingDataError(
                 "net income", ["us-gaap:" + c for c in NET_INCOME_CONCEPTS], max(missing_ni),
@@ -304,12 +369,18 @@ def build(
             f"are both not positive: the valued flow is never positive, a reverse DCF has no meaningful solution.")
 
     # ---- base value of the growth metric ----
-    base_metric = _base_metric(fund, growth_metric, base_year, base_rev, fcff_y, span)
+    if quarterly:
+        base_metric = _base_metric_ttm(fund, growth_metric, base_rev, fcf_computed, ttm_fcff, base_end, span)
+        if growth_metric == "fcf":
+            flags.append(f"Base FCFF normalized = 8-quarter FCFF margin × TTM revenue = {base_metric.value:,.1f} $mm; "
+                         f"TTM actual FCFF = {ttm_fcff:,.1f} $mm (reference only)")
+    else:
+        base_metric = _base_metric(fund, growth_metric, base_year, base_rev, fcff_y, span)
     if growth_metric != "revenue":
         label = METRIC_NAMES[growth_metric]
         if base_metric.value <= 0:
             raise NegativeEconomicsError(
-                f"[{COMPONENT_ID}] base {label} ≤ 0 ({base_metric.value:,.1f} $mm, FY{base_year}): growth in % is "
+                f"[{COMPONENT_ID}] base {label} ≤ 0 ({base_metric.value:,.1f} $mm, {base_label}): growth in % is "
                 f"undefined — choose Revenue as the growth metric.")
         # revenue is derived as X_t / margin_X_t: that margin must stay positive along the path
         own = METRIC_MARGIN[growth_metric]
@@ -323,12 +394,20 @@ def build(
     # ---- historical growth ----
     hist: Optional[float] = None
     old = fund.revenue_5y_ago
-    if old is None or old.value is None or old.value <= 0 or base_rev.value <= 0:
+    ann_rev = fund.annual["revenue"][ann_year]          # annual 10-K revenue on both bases (SPEC)
+    if old is None or old.value is None or old.value <= 0 or ann_rev.value <= 0:
         flags.append("5-year historical growth not available")
     else:
-        hist = (base_rev.value / old.value) ** (1 / 5) - 1
+        hist = (ann_rev.value / old.value) ** (1 / 5) - 1
     if growth_metric == "revenue":
         hist_g, hist_years = hist, (5 if hist is not None else None)
+    elif growth_metric == "oe" and missing_ni:
+        hist_g, hist_years = None, None
+        flags.append(f"historical {METRIC_NAMES[growth_metric]} growth n/a (annual net income not reported for "
+                     f"{', '.join(f'FY{y}' for y in missing_ni)})")
+    elif growth_metric == "fcf" and not fcff_y:
+        hist_g, hist_years = None, None
+        flags.append(f"historical {METRIC_NAMES[growth_metric]} growth n/a (annual FCFF not computable)")
     else:
         hist_g, hist_years, why = _window_cagr(fund, growth_metric, window, fcff_y)
         if hist_g is None:
@@ -349,7 +428,7 @@ def build(
             name="historical_roic", value=roic, unit="rate",
             source=SourceRef(source="derived",
                              description=f"{len(window)}y average of NOPAT / avg invested capital "
-                                         f"(equity + debt − cash − ST investments), {span}"),
+                                         f"(equity + debt − cash − ST investments), {ann_span}"),
             fiscal_year=base_year,
         )
     if cap_years > 0 and profit_metric != "ebit_margin":
@@ -386,7 +465,85 @@ def build(
         base_metric=base_metric,
         hist_growth_metric=hist_g,
         hist_growth_years=hist_years,
+        basis="quarterly" if quarterly else "annual",
+        base_period_end=base_end,
     )
+
+
+# ---------------------------------------------------------------------------------------------------------
+# Quarterly basis (SPEC "Quarterly basis"): ratios of 8-quarter sums, base = TTM
+# ---------------------------------------------------------------------------------------------------------
+Q_ITEMS = ("revenue", "ebit", "pretax", "tax", "da", "capex", "nwc")
+
+
+def _qvalue(fund: Fundamentals, item: str, q: str) -> float:
+    dp = fund.quarterly.get(item, {}).get(q)
+    if dp is None:
+        raise MissingDataError(item, [], None, detail=f"[{COMPONENT_ID}] quarterly {item} at {q} needed for the "
+                                                      f"8-quarter window.")
+    return float(dp.value)
+
+
+def _check_quarterly(fund: Fundamentals) -> None:
+    if len(fund.quarters) != 9:
+        raise MissingDataError("quarters", [], None, detail=f"[{COMPONENT_ID}] quarterly basis needs 9 quarter ends "
+                                                            f"(8 quarters + 1), have {len(fund.quarters)}.")
+    if fund.ttm.get("revenue") is None:
+        raise MissingDataError("TTM revenue", [], None, detail=f"[{COMPONENT_ID}] quarterly basis without TTM revenue.")
+
+
+def _quarterly_ratios(fund: Fundamentals, qs: list[str], yearly: dict) -> dict[str, Optional[float]]:
+    """Ratios of 8-quarter sums; per-quarter ratios go to yearly['q_<name>'] (display only).
+    nwc_pct = mean(NWC at the 8 quarter ends) / (ΣRev / 2); per quarter NWC_q / (4 × Rev_q)."""
+    v = {item: {q: _qvalue(fund, item, q) for q in qs} for item in Q_ITEMS}
+    tot = {item: sum(v[item].values()) for item in Q_ITEMS if item != "nwc"}
+    if tot["revenue"] == 0:
+        raise MissingDataError("revenue", [], None, detail=f"[{COMPONENT_ID}] 8-quarter revenue sum is zero.")
+    rev = v["revenue"]
+    yearly["q_ebit_margin"] = {q: v["ebit"][q] / rev[q] for q in qs if rev[q]}
+    yearly["q_tax_rate"] = {q: v["tax"][q] / v["pretax"][q] for q in qs if v["pretax"][q]}
+    yearly["q_da_pct"] = {q: v["da"][q] / rev[q] for q in qs if rev[q]}
+    yearly["q_capex_pct"] = {q: v["capex"][q] / rev[q] for q in qs if rev[q]}
+    yearly["q_nwc_pct"] = {q: v["nwc"][q] / (4 * rev[q]) for q in qs if rev[q]}
+    mean_nwc = sum(v["nwc"].values()) / len(qs)
+    return {
+        "ebit_margin": tot["ebit"] / tot["revenue"],
+        "tax_rate": None if tot["pretax"] == 0 else tot["tax"] / tot["pretax"],
+        "da_pct": tot["da"] / tot["revenue"],
+        "capex_pct": tot["capex"] / tot["revenue"],
+        "nwc_pct": mean_nwc / (tot["revenue"] / 2),
+    }
+
+
+def fcff_quarter(fund: Fundamentals, q: str, prev: str, tax_rate: float) -> float:
+    """FCFF of the quarter ending q: EBIT_q × (1 − tax) + D&A_q − Capex_q − (NWC_q − NWC_prev)."""
+    return (_qvalue(fund, "ebit", q) * (1 - tax_rate) + _qvalue(fund, "da", q) - _qvalue(fund, "capex", q)
+            - (_qvalue(fund, "nwc", q) - _qvalue(fund, "nwc", prev)))
+
+
+def _base_metric_ttm(fund: Fundamentals, metric: str, base_rev: DataPoint, fcf_margin_8q: DataPoint,
+                     ttm_fcff: Optional[float], base_end: str, span: str) -> DataPoint:
+    """Base value of G on the quarterly basis: TTM revenue / EBIT / net income; FCFF normalized =
+    8-quarter FCFF margin (computed, not an override) × TTM revenue, TTM actual FCFF in the SourceRef note."""
+    if metric == "revenue":
+        return base_rev
+    if metric == "ebit":
+        return fund.ttm["ebit"]
+    if metric == "oe":
+        dp = fund.ttm.get("net_income")
+        if dp is None:
+            raise MissingDataError("net income", ["us-gaap:" + c for c in NET_INCOME_CONCEPTS], None,
+                                   detail=f"[{COMPONENT_ID}] TTM net income needed for the owner-earnings growth metric.")
+        return dp
+    m = fcf_margin_8q.value
+    return DataPoint(
+        name="fcff", value=m * base_rev.value, unit="$mm",
+        source=SourceRef(source="derived",
+                         description=f"FCFF base (normalized) = 8-quarter FCFF margin {m:.4%} ({span}) × TTM revenue "
+                                     f"{base_rev.value:,.1f} to {base_end}",
+                         period_end=base_end,
+                         note=f"TTM actual FCFF = {ttm_fcff:,.1f} $mm (reference only, not used)"),
+        fiscal_year=int(base_end[:4]))
 
 
 def fcff_actual(fund: Fundamentals, fy: int, tax_rate: float) -> float:

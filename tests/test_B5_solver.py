@@ -607,3 +607,17 @@ def test_oe_mode_terminal_growth_vs_ke():
     kw = solver.model_kwargs(a, w)
     with pytest.raises(SolveError, match="Cost of equity is required"):
         solver.dcf_ev(0.05, **dict(kw, cost_of_equity=None))
+
+
+def test_quarterly_basis_labels_and_base():
+    """Quarterly basis (KO fixture): Rev_0 = TTM revenue, forecast year t labelled base_year + t (TTM end year)."""
+    from tests.test_B2_quarterly import _extract
+    from tests.test_B3_assumptions import make_market
+    fund = _extract("KO")
+    a = b3.build(fund)
+    w = b4.compute(fund, make_market(price=70.0), a.tax_rate.value)
+    r = solver.solve(a, w)
+    assert a.basis == "quarterly" and a.base_year == 2026
+    assert [row.fiscal_year for row in r.forecast] == list(range(2027, 2027 + a.horizon))
+    assert r.forecast[0].revenue == pytest.approx(a.base_revenue.value * (1 + r.implied_growth))
+    assert abs(r.difference) < 0.01

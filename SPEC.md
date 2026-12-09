@@ -165,3 +165,32 @@ Grids:
 - Discount-rate × g_T grid: as before, on WACC (EBIT/FCF modes) or Ke (OE mode).
 Excel: the growth × target-margin grid is a live Excel Data Table whose row/column input cells are the ImpliedGrowth
 and TargetMargin input cells (both constants); the discount-rate grid stays as values.
+
+## Quarterly basis (user decision 2026-12-09: base = TTM, all ratios over the last 8 quarters)
+
+B2 builds a quarterly layer from 10-Q/10-K XBRL facts (all quarters must be consecutive fiscal quarters):
+- Flow items (revenue, ebit, pretax, tax, net_income, da, capex, interest): 3-month values where reported (10-Q, duration
+  80–100 days); otherwise derived from year-to-date facts by differencing (6M − 3M, 9M − 6M) and Q4 = FY (10-K) − 9M YTD.
+  Cash-flow items (da, capex) are usually YTD-only in 10-Qs → differencing is the normal path.
+- Instant items (current assets/liabilities, cash, st investments, debt components, equity) at each quarter end.
+- NWC per quarter end as in the annual rule.
+- Fundamentals.quarterly[item][period_end] = DataPoint (derived ones: source "derived", formula in description, the
+  YTD components in Fundamentals.components). Fundamentals.ttm[item] = sum of the last 4 quarters (flows).
+- Need the last 9 quarter ends of balance data (8 quarters + 1 for ΔNWC) and 8 quarters of flows.
+- If any required quarterly value cannot be built (missing tag in a 10-Q, YTD pieces inconsistent, gaps) → Fundamentals.basis
+  = "annual" (existing 3-year annual logic, unchanged) and a note/flag "Quarterly data unavailable (<reason>): 3-year annual
+  data used". Otherwise basis = "quarterly".
+
+B3 on quarterly basis:
+- Base = TTM (last 4 quarters): base revenue = TTM revenue, base EBIT / net income / FCFF = TTM values; base date = last quarter end.
+- Ratios = ratios of 8-quarter SUMS (robust to seasonality and sign changes), not means of quarterly ratios:
+  ebit_margin = ΣEBIT/ΣRev; tax = ΣTax/ΣPretax (same clamp rule); da = ΣDA/ΣRev; capex = ΣCapex/ΣRev;
+  nwc_pct = mean(NWC at the 8 quarter ends) / (ΣRev/2); fcf_margin = ΣFCFF/ΣRev with quarterly FCFF_q =
+  EBIT_q(1−t) + DA_q − Capex_q − (NWC_q − NWC_{q−1}); oe_margin = ΣNI/ΣRev.
+- Base value of growth metric G ≠ revenue: revenue: TTM; ebit/oe: TTM actual; **fcf: normalized = fcf_margin(8Q) × TTM revenue**
+  (TTM actual FCFF shown alongside for reference).
+- Historical revenue growth (5y CAGR) and historical ROIC stay on annual 10-K data (comparison metrics, need long history).
+  Historical growth of EBIT/FCF/OE: annual window as before.
+- Assumptions.basis ("quarterly"|"annual") and Assumptions.base_period_end (YYYY-MM-DD); forecast year t is labelled by
+  base_period_end + t years (UI/Excel show "Year t (to MMM YYYY)").
+Balance-sheet inputs for EV (debt, cash, shares) are unchanged (latest 10-Q/10-K).

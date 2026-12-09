@@ -379,3 +379,92 @@ def test_fcf_and_oe_mode_negative_checks():
     with pytest.raises(NegativeEconomicsError, match="both not positive"):
         assumptions.build(make_fund(annual2), profit_metric="oe_margin")
     assert assumptions.build(make_fund(annual2)).oe_margin.value < 0     # computed, not used: no stop
+
+
+# ---------------- quarterly basis (SPEC "Quarterly basis"), KO / MSFT / WMT fixtures ----------------
+# KO 8 flow quarters 2024-12-31..2026-10-02 (hand-copied from the 10-Q/10-K facts; Q4s = FY − 9M YTD):
+KO_Q = {
+    "revenue": [11544, 11129, 12535, 12455, 11822, 12472, 13380, 13380],
+    "ebit":    [2709, 3659, 4280, 3982, 1841, 4359, 4672, 4465],
+    "pretax":  [2806, 4057, 4796, 4183, 2962, 4611, 5475, 4833],
+    "tax":     [593, 722, 993, 500, 646, 645, 1037, 777],
+    "da":      [276, 267, 279, 268, 236, 264, 266, 253],
+    "capex":   [803, 309, 442, 479, 882, 266, 418, 379],
+    "net_income": [2195, 3330, 3810, 3696, 2271, 3924, 4425, 4009],
+}
+KO_NWC = [-11774, -9953, -4418, -3452, -5214, -736, 1672, 641, 355]      # 9 quarter ends from 2024-09-27
+
+
+def _q_fund(t):
+    from tests.test_B2_quarterly import _extract
+    return _extract(t)
+
+
+def test_quarterly_ratios_are_ratios_of_8q_sums_ko():
+    fund = _q_fund("KO")
+    assert fund.basis == "quarterly"
+    a = assumptions.build(fund)
+    S = {k: sum(v) for k, v in KO_Q.items()}
+    assert a.basis == "quarterly" and a.base_period_end == "2026-10-02" and a.base_year == 2026
+    assert a.base_revenue.value == pytest.approx(12472 + 13380 + 13380 + 11822)            # TTM = 51,054
+    assert a.ebit_margin.value == pytest.approx(S["ebit"] / S["revenue"])
+    t = S["tax"] / S["pretax"]
+    assert a.tax_rate.value == pytest.approx(t)
+    assert a.da_pct.value == pytest.approx(S["da"] / S["revenue"])
+    assert a.capex_pct.value == pytest.approx(S["capex"] / S["revenue"])
+    assert a.nwc_pct.value == pytest.approx(_mean(KO_NWC[1:]) / (S["revenue"] / 2))
+    fcff = [KO_Q["ebit"][i] * (1 - t) + KO_Q["da"][i] - KO_Q["capex"][i] - (KO_NWC[i + 1] - KO_NWC[i])
+            for i in range(8)]
+    assert a.fcf_margin.value == pytest.approx(sum(fcff) / S["revenue"])
+    assert a.oe_margin.value == pytest.approx(S["net_income"] / S["revenue"])
+    assert "8-quarter sum ratio (8 quarters 2024-12-31..2026-10-02)" in a.ebit_margin.source.description
+    # TTM actual FCFF reported for reference in the FCF-margin SourceRef note
+    assert f"{sum(fcff[-4:]):,.1f}" in a.fcf_margin.source.note
+    # per-quarter display ratios next to the annual ones
+    assert a.yearly_ratios["q_ebit_margin"]["2026-10-02"] == pytest.approx(4465 / 13380)
+    assert a.yearly_ratios["q_nwc_pct"]["2026-10-02"] == pytest.approx(355 / (4 * 13380))
+    assert set(a.yearly_ratios["ebit_margin"]) == {2023, 2024, 2025}                       # annual kept
+    assert any(f.startswith("Quarterly basis: base = TTM to 2026-10-02") for f in a.flags)
+    # historical 5y CAGR stays on the annual 10-K revenue (FY2025 47,941), not on the TTM
+    assert a.hist_cagr_5y == pytest.approx((47941.0 / fund.revenue_5y_ago.value) ** 0.2 - 1)
+
+
+def test_quarterly_base_metrics_ko():
+    fund = _q_fund("KO")
+    ttm_rev = 51054.0
+    assert assumptions.build(fund, growth_metric="ebit").base_metric.value == pytest.approx(4359 + 4672 + 4465 + 1841)
+    assert assumptions.build(fund, growth_metric="oe").base_metric.value == pytest.approx(3924 + 4425 + 4009 + 2271)
+    a = assumptions.build(fund, growth_metric="fcf")
+    assert a.base_metric.value == pytest.approx(a.fcf_margin.value * ttm_rev)               # normalized
+    assert "TTM actual FCFF" in a.base_metric.source.note
+    assert any(f.startswith("Base FCFF normalized") and "TTM actual FCFF" in f for f in a.flags)
+    # an analyst override of the FCF margin does not change the normalized base (computed 8Q margin)
+    b = assumptions.build(fund, growth_metric="fcf", overrides={"fcf_margin": 0.20})
+    assert b.fcf_margin.value == 0.20 and b.base_metric.value == pytest.approx(a.base_metric.value)
+
+
+@pytest.mark.parametrize("t", ["MSFT", "KO", "WMT"])
+def test_quarterly_normalized_vs_ttm_actual_fcff(t):
+    """Normalized FCFF base (8Q margin × TTM revenue) and TTM actual FCFF are both computed and reported."""
+    a = assumptions.build(_q_fund(t), growth_metric="fcf")
+    fund = _q_fund(t)
+    tax = a.tax_rate.value
+    qs = fund.quarters
+    actual = sum(assumptions.fcff_quarter(fund, q, p, tax) for p, q in zip(qs[-5:-1], qs[-4:]))
+    assert a.base_metric.value == pytest.approx(a.fcf_margin.value * fund.ttm["revenue"].value)
+    assert f"{actual:,.1f}" in a.base_metric.source.note
+    assert a.base_metric.value > 0 and actual > 0
+
+
+def test_annual_fallback_flag_is_propagated():
+    fund = make_fund()
+    fund.notes.append("Quarterly data unavailable (capex for the quarter ending X ...): 3-year annual data used")
+    a = assumptions.build(fund)
+    assert a.basis == "annual" and a.base_year == 2025
+    assert any(f.startswith("Quarterly data unavailable") for f in a.flags)
+
+
+def test_annual_basis_fields_default():
+    a = assumptions.build(make_fund())
+    assert a.basis == "annual" and a.base_period_end == ""          # synthetic SourceRef has no period end
+    assert not any(k.startswith("q_") for k in a.yearly_ratios)

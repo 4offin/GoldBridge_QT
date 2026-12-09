@@ -136,7 +136,7 @@ def test_total_da_concept_has_no_components():
     f = _facts("WMT")
     r = b2.extract(f, _company("WMT", f["cik"]))
     assert r.annual["da"][2026].source.concept == "us-gaap:DepreciationAmortizationAndAccretionNet"
-    assert not any(k.startswith("da_") for k in r.components)
+    assert not any(k.startswith("da_FY") for k in r.components)   # annual layer; quarterly YTD keys are "da_Q..."
 
 
 def test_nvda_st_investments_current_afs_maturities():

@@ -94,6 +94,10 @@ class Fundamentals:
     latest: dict[str, DataPoint]                         # latest balance sheet: debt, cash, st_investments, diluted_shares
     components: dict[str, list[DataPoint]] = field(default_factory=dict)  # breakdown of sums, e.g. "debt_latest", "nwc_FY2025"
     revenue_5y_ago: Optional[DataPoint] = None
+    basis: str = "annual"                                 # "quarterly" (TTM base, 8-quarter ratios) | "annual" (fallback)
+    quarters: list[str] = field(default_factory=list)     # quarter-end dates, ascending (last 9 incl. the extra one)
+    quarterly: dict[str, dict[str, DataPoint]] = field(default_factory=dict)  # item -> quarter end -> value
+    ttm: dict[str, DataPoint] = field(default_factory=dict)  # item -> sum of the last 4 quarters (flows)
     conflicts: list[Conflict] = field(default_factory=list)
     notes: list[str] = field(default_factory=list)
 
@@ -140,6 +144,8 @@ class Assumptions:
     base_metric: Optional[DataPoint] = None  # base-year value of the growth metric (revenue, EBIT, FCFF or net income)
     hist_growth_metric: Optional[float] = None  # historical CAGR of the growth metric (revenue: 5y; others: window)
     hist_growth_years: Optional[int] = None     # years that CAGR spans
+    basis: str = "annual"                       # "quarterly" | "annual"
+    base_period_end: str = ""                   # YYYY-MM-DD of the base (TTM end or FY end)
 
 
 @dataclass

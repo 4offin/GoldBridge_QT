@@ -1,11 +1,12 @@
 """B2 — Fundamentals extraction from SEC companyfacts (XBRL).
 
-Purpose: turn the SEC companyfacts JSON into annual series (last N+1 fiscal years) and the
-latest balance sheet, every number with a SourceRef. Level: 1 Code (deterministic parsing,
+Purpose: turn the SEC companyfacts JSON into annual series (last N+1 fiscal years), the
+latest balance sheet and a quarterly layer (8 fiscal quarters + TTM), every number with a SourceRef. Level: 1 Code (deterministic parsing,
 one right answer; no LLM). Inputs: companyfacts dict (T1), CompanyInfo (B1). Output:
 models.Fundamentals. Failure: models.MissingDataError(item, tried_concepts, fiscal_year)
 whenever a required line is missing — no zero-fill, no other sources (SPEC "Data rules").
-Tested by tests/test_B2_fundamentals.py.
+Tested by tests/test_B2_fundamentals.py and tests/test_B2_quarterly.py. The quarterly layer never stops
+the run: if it cannot be built, Fundamentals.basis = "annual" with a note.
 
 Public API
 ----------
@@ -123,6 +124,35 @@ used (ties: larger accession number) and a models.Conflict lists one DataPoint p
 value (its latest filing). Identical values in several filings are not conflicts. Example: AAPL
 FY2019 diluted shares 4,648.9 (pre-split) vs 18,595.7 (restated).
 
+Quarterly layer (SPEC "Quarterly basis"; tests/test_B2_quarterly.py)
+--------------------------------------------------------------------
+Built after the annual layer, which stays complete and unchanged (historical growth, ROIC, fallback).
+* Fiscal years = (start, end) of the 10-K annual revenue periods; the fiscal year in progress starts the day
+  after the latest FY end. Interior quarter ends of a FY = end dates of 10-Q revenue facts (3-month or YTD)
+  inside it; position n (Q1..Q4) = order inside the FY; the facts' `fp` (Q1/Q2/Q3) must agree with n, else
+  misalignment -> annual fallback. The last 9 quarter ends are used (8 flow quarters + 1 balance date for the
+  first ΔNWC); the last one must be the latest filing's period end D, and consecutive ends must be 80–100 days
+  apart (52/53-week quarters included).
+* Flows (revenue, ebit, pretax, tax, da, capex required; net_income, interest optional): per quarter and per
+  concept of the annual chain (first concept that can build the value wins): reported 3-month fact (80–100
+  days, forms 10-Q/10-K and amendments); else YTD(FY start..q) − YTD(FY start..previous quarter end), Q4 =
+  10-K FY − 9M YTD. Derived values: source "derived", formula + accessions in the description, both YTD
+  facts in Fundamentals.components["<item>_Q<quarter end>"] (e.g. "capex_Q2026-03-31"). When both a 3-month
+  fact and the YTD pair exist they must agree (tolerance below) — else "YTD pieces inconsistent" -> fallback.
+  D&A: total-D&A chain per quarter, else Depreciation + AmortizationOfIntangibleAssets ("da_Q<end>"); if
+  amortization cannot be built for every quarter that needs it, it is 0 (noted) in all of them, so the window
+  has one definition (GOOGL: no FY amortization fact in the 10-K, as in the annual layer).
+* Instants at the 9 quarter ends (forms 10-K/10-Q + amendments): current assets/liabilities, cash,
+  st_investments (missing -> 0 noted), debt (same component rules, "debt_Q<end>"), equity (optional), and
+  NWC by the annual formula ("nwc_Q<end>").
+* Consistency: for every complete FY inside the 8 quarters the 4 quarters of each flow must sum to the 10-K
+  annual value within max(0.5 %, 1 $mm, the company's rounding unit) — MSFT discloses amortization in $0.1bn
+  steps, so a one-unit difference is rounding, not inconsistency.
+* Fundamentals.ttm[item] = sum of the last 4 quarters (flows), source "derived".
+* Any required value not buildable, misaligned or inconsistent -> basis "annual", quarterly/ttm/quarters
+  empty, no quarterly notes/conflicts kept, and the note "Quarterly data unavailable (<reason>): N-year
+  annual data used". Otherwise basis "quarterly". Fixtures: MSFT, NVDA, KO, WMT, GOOGL all reach "quarterly".
+
 Provenance
 ----------
 Every XBRL DataPoint: SourceRef(source="SEC XBRL", concept="us-gaap:X", form, accession, filed,
@@ -202,6 +232,13 @@ ALL_DEBT_CONCEPTS = DEBT_NONCURRENT + DEBT_TOTAL_LT + DEBT_CURRENT + DEBT_ST_TOT
 NOT_REPORTED = "not reported -> 0"
 DA_PARTS = ["Depreciation", "AmortizationOfIntangibleAssets"]
 AMORT_NOT_REPORTED = "amortization not reported -> 0"
+Q_FORMS = {"10-Q", "10-Q/A", "10-K", "10-K/A"}
+Q_BALANCE = 9                 # quarter ends of balance data: 8 flow quarters + 1 for the first ΔNWC
+Q_TOL = 0.005                 # 0.5 % consistency tolerance (quarters vs FY, 3-month vs YTD difference)
+Q_ABS_TOL = 1.0               # $mm floor of the tolerance (rounding of small lines)
+Q_REQUIRED_FLOWS = ["revenue", "ebit", "pretax", "tax", "da", "capex"]
+Q_OPTIONAL_FLOWS = ["net_income", "interest"]
+QUARTERLY_UNAVAILABLE = "Quarterly data unavailable"
 
 
 def _d(s: str) -> date:
@@ -269,15 +306,18 @@ class _Ctx:
 
     # ---------- selection with restatement handling ----------
     def select(self, name: str, concept: str, end: str, forms: set, kind: str,
-               fy: Optional[int], record: bool = True) -> Optional[models.DataPoint]:
-        """kind: 'annual' (350-380 d), 'instant', 'quarter' (80-100 d)."""
+               fy: Optional[int], record: bool = True, start: Optional[str] = None) -> Optional[models.DataPoint]:
+        """kind: 'annual' (350-380 d), 'instant', 'quarter' (80-100 d), 'period' (exact `start`..`end`)."""
         L, unit = self.facts_of(concept)
         cands = []
         for f in L:
             if f.get("end") != end or f.get("form") not in forms or "val" not in f:
                 continue
             dur = _duration(f)
-            if kind == "instant":
+            if kind == "period":
+                if f.get("start") != start:
+                    continue
+            elif kind == "instant":
                 if dur is not None:
                     continue
             else:
@@ -299,7 +339,7 @@ class _Ctx:
                 f"{v / 1e6:g} ({f.get('form')} filed {f.get('filed')})" for v, f in others_by_val.items())
         dp = self.datapoint(name, concept, unit, used, fy, note)
         if others_by_val and record:
-            key = (name, concept, end, kind)
+            key = (name, concept, end, kind, start)
             if key not in self._conflict_keys:
                 self._conflict_keys.add(key)
                 others = [self.datapoint(name, concept, unit, f, fy, "superseded by later filing")
@@ -485,6 +525,283 @@ def _snake(concept: str) -> str:
     return out
 
 
+# ======================================================================================
+# Quarterly layer (SPEC "Quarterly basis")
+# ======================================================================================
+def _rounding_unit(*values: float) -> float:
+    """Largest of 1, 10, 100, 1000 $mm that divides every value: the precision the company reports at
+    (MSFT discloses amortization in $0.1bn steps, so YTD differences can be off by one unit)."""
+    unit = 1.0
+    for u in (10.0, 100.0, 1000.0):
+        if all(abs(v / u - round(v / u)) < 1e-9 for v in values):
+            unit = u
+    return unit
+
+
+def _tol(ref: float, *values: float) -> float:
+    return max(Q_TOL * abs(ref), Q_ABS_TOL, _rounding_unit(*values))
+
+
+class _QuarterlyUnavailable(Exception):
+    """Raised inside the quarterly builder; the message is the analyst-facing reason."""
+
+
+def _fiscal_years(ctx: _Ctx) -> list[tuple[str, str]]:
+    """(start, end) of the 10-K annual revenue periods, newest first, ends >= 300 days apart."""
+    pairs: dict[str, str] = {}
+    for c in CHAINS["revenue"]:
+        L, _ = ctx.facts_of(c)
+        for f in L:
+            if f.get("form") in ANNUAL_FORMS and f.get("start"):
+                dur = _duration(f)
+                if ANNUAL_DAYS[0] <= dur <= ANNUAL_DAYS[1]:
+                    pairs.setdefault(f["end"], f["start"])
+    out: list[tuple[str, str]] = []
+    for e in sorted(pairs, reverse=True):
+        if not out or (_d(out[-1][1]) - _d(e)).days >= MIN_FY_SPACING_DAYS:
+            out.append((pairs[e], e))
+    return out
+
+
+def _quarter_calendar(ctx: _Ctx, d: str) -> list[dict]:
+    """All fiscal quarters (ascending) of the recent fiscal years, each
+    {end, start_fy (FY start S), fy_end (E or None for the FY in progress), n (1..4), prev (previous quarter end
+    in the same FY or None), fy (label)}. Interior quarter ends come from 10-Q revenue facts (3-month or YTD)
+    inside the FY; the fiscal-quarter position n is cross-checked against the facts' `fp` field."""
+    fys = _fiscal_years(ctx)
+    if not fys:
+        raise _QuarterlyUnavailable("no 10-K annual revenue periods")
+    periods = [(s, e) for s, e in fys[:4]]
+    latest_end = fys[0][1]
+    if d > latest_end:                                   # fiscal year in progress
+        periods.insert(0, ((_d(latest_end) + timedelta(days=1)).isoformat(), None))
+    rev_facts = []
+    for c in CHAINS["revenue"]:
+        L, _ = ctx.facts_of(c)
+        rev_facts += [f for f in L if f.get("form") in Q_FORMS and f.get("start")]
+    quarters: list[dict] = []
+    for s, e in sorted(periods, key=lambda p: p[0]):
+        fp_at: dict[str, set] = {}
+        for f in rev_facts:
+            if f["start"] >= s and f["end"] > s and (e is None or f["end"] < e):
+                dur = _duration(f)
+                if QUARTER_DAYS[0] <= dur <= 300:
+                    fp_at.setdefault(f["end"], set()).add(f.get("fp"))
+        interior = sorted(fp_at)
+        if e is None:
+            interior = [q for q in interior if q <= d]
+        fy = _fy_label(e) if e else _fy_label((_d(s) + timedelta(days=364)).isoformat())
+        ends = interior + ([e] if e else [])
+        prev = None
+        for i, q in enumerate(ends):
+            n = i + 1
+            fps = {x for x in fp_at.get(q, set()) if x in ("Q1", "Q2", "Q3")}
+            if fps and fps != {f"Q{n}"}:
+                raise _QuarterlyUnavailable(f"fiscal-quarter misalignment at {q}: position Q{n} in FY{fy}, "
+                                            f"10-Q facts say {', '.join(sorted(fps))}")
+            quarters.append(dict(end=q, start_fy=s, fy_end=e, n=n, prev=prev, fy=fy))
+            prev = q
+    return quarters
+
+
+def _q_flow(ctx: _Ctx, item: str, concepts: list[str], q: dict, components: dict) -> Optional[models.DataPoint]:
+    """3-month value of `item` for quarter `q`: reported 3-month fact, else YTD(S..q) − YTD(S..prev)
+    (Q4: 10-K FY − 9M YTD). The first concept that can build the value wins. Both paths available and
+    disagreeing by > tolerance -> _QuarterlyUnavailable (YTD pieces inconsistent)."""
+    end, s, fy = q["end"], q["start_fy"], q["fy"]
+    for c in concepts:
+        direct = ctx.select(item, c, end, Q_FORMS, "quarter", fy)
+        if q["n"] == 1:
+            if direct is not None:
+                return direct
+            continue
+        ytd_q = ctx.select(f"{item}_ytd", c, end, Q_FORMS, "period", fy, start=s)
+        ytd_p = ctx.select(f"{item}_ytd", c, q["prev"], Q_FORMS, "period", fy, start=s)
+        if ytd_q is None or ytd_p is None:
+            if direct is not None:
+                return direct
+            continue
+        diff = ytd_q.value - ytd_p.value
+        if direct is not None:
+            if abs(direct.value - diff) > _tol(direct.value, direct.value, ytd_q.value, ytd_p.value):
+                raise _QuarterlyUnavailable(
+                    f"{item} {end}: YTD pieces inconsistent (3-month {direct.value:,.1f} vs YTD difference "
+                    f"{diff:,.1f}, us-gaap:{c})")
+            return direct
+        label = f"Q{q['n']} FY{fy}"
+        kind = "Q4 = FY (10-K) − 9M YTD" if q["fy_end"] == end else f"{label} = YTD − prior YTD"
+        desc = (f"{item} {label} ({ytd_p.source.period_end}..{end}): {kind}: us-gaap:{c} "
+                f"{s}..{end} ({ytd_q.value:,.1f}, {ytd_q.source.form} {ytd_q.source.accession}) − "
+                f"{s}..{q['prev']} ({ytd_p.value:,.1f}, {ytd_p.source.form} {ytd_p.source.accession}); "
+                f"components in Fundamentals.components['{item}_Q{end}']")
+        src = models.SourceRef(source="derived", description=desc, url=ctx.facts_url, retrieved_at=ctx.retrieved_at,
+                               concept=f"us-gaap:{c} (YTD difference)", period_end=end,
+                               period_start=(_d(q["prev"]) + timedelta(days=1)).isoformat())
+        components[f"{item}_Q{end}"] = [ytd_q, ytd_p]
+        return models.DataPoint(name=item, value=diff, unit="$mm", source=src, fiscal_year=fy)
+    return None
+
+
+def _q_da_series(ctx: _Ctx, flows_q: list[dict], components: dict, notes: list[str]
+                 ) -> Optional[dict[str, models.DataPoint]]:
+    """Quarterly D&A: a total-D&A concept (chain) per quarter, else Depreciation + AmortizationOfIntangibleAssets.
+    One amortization definition for the whole 8-quarter window: if AmortizationOfIntangibleAssets cannot be
+    built for every quarter that needs the parts, it is 0 (noted) in all of them, i.e. D&A = Depreciation only —
+    the same definition the annual layer uses when the 10-K has no amortization fact (GOOGL). Returns None if
+    a quarter has neither a total concept nor Depreciation."""
+    out: dict[str, models.DataPoint] = {}
+    parts: dict[str, tuple] = {}
+    for q in flows_q:
+        total = _q_flow(ctx, "da", CHAINS["da"], q, components)
+        if total is not None:
+            out[q["end"]] = total
+            continue
+        dep = _q_flow(ctx, "da_depreciation", ["Depreciation"], q, components)
+        if dep is None:
+            return None
+        parts[q["end"]] = (q, dep, _q_flow(ctx, "da_amortization", ["AmortizationOfIntangibleAssets"], q, components))
+    use_amort = all(a is not None for _, _, a in parts.values())
+    if parts and not use_amort:
+        missing = [e for e, (_, _, a) in parts.items() if a is None]
+        notes.append(f"quarterly da: AmortizationOfIntangibleAssets not buildable for {', '.join(missing)} -> "
+                     f"{AMORT_NOT_REPORTED} in all {len(parts)} quarters (D&A = Depreciation only, one definition)")
+    for e, (q, dep, amort) in parts.items():
+        note = ""
+        if not use_amort:
+            amort = ctx.zero_point("da_amortization", ["AmortizationOfIntangibleAssets"], e, q["fy"], AMORT_NOT_REPORTED)
+            note = AMORT_NOT_REPORTED
+        desc = (f"D&A Q{q['n']} FY{q['fy']} = Depreciation ({dep.value:,.1f}) + AmortizationOfIntangibleAssets "
+                f"({amort.value:,.1f}); components in Fundamentals.components['da_Q{e}']")
+        src = models.SourceRef(source="derived", description=desc, url=ctx.facts_url, retrieved_at=ctx.retrieved_at,
+                               concept="Depreciation + AmortizationOfIntangibleAssets", period_end=e,
+                               period_start=dep.source.period_start, note=note)
+        components[f"da_Q{e}"] = [dep, amort]
+        out[e] = models.DataPoint("da", dep.value + amort.value, "$mm", src, q["fy"])
+    return out
+
+
+def _annual_ref(ctx: _Ctx, item: str, end: str, fy: int) -> Optional[float]:
+    """10-K annual value of a flow item for the FY consistency check (None if not reported)."""
+    if item == "da":
+        tot = ctx.chain("da", CHAINS["da"], end, ANNUAL_FORMS, "annual", fy, record=False)
+        if tot is not None:
+            return tot.value
+        parts = [ctx.select("x", c, end, ANNUAL_FORMS, "annual", fy, record=False) for c in DA_PARTS]
+        return None if parts[0] is None else parts[0].value + (parts[1].value if parts[1] else 0.0)
+    dp = ctx.chain(item, CHAINS[item], end, ANNUAL_FORMS, "annual", fy, record=False)
+    return None if dp is None else dp.value
+
+
+def _build_quarterly(ctx: _Ctx, d: str) -> tuple[list[str], dict, dict, dict, list[str]]:
+    """Returns (quarter ends, quarterly, ttm, components, notes) or raises _QuarterlyUnavailable."""
+    cal = _quarter_calendar(ctx, d)
+    if not cal or cal[-1]["end"] != d:
+        raise _QuarterlyUnavailable(f"latest filing period {d} is not the last fiscal quarter found "
+                                    f"({cal[-1]['end'] if cal else 'none'})")
+    if len(cal) < Q_BALANCE:
+        raise _QuarterlyUnavailable(f"need {Q_BALANCE} consecutive quarter ends, found {len(cal)}")
+    cal = cal[-Q_BALANCE:]
+    for a, b in zip(cal, cal[1:]):
+        gap = (_d(b["end"]) - _d(a["end"])).days
+        if not (QUARTER_DAYS[0] <= gap <= QUARTER_DAYS[1]):
+            raise _QuarterlyUnavailable(f"quarters not consecutive: {a['end']} -> {b['end']} ({gap} days)")
+    flows_q = cal[1:]
+    quarterly: dict[str, dict[str, models.DataPoint]] = {}
+    components: dict[str, list[models.DataPoint]] = {}
+    notes: list[str] = []
+
+    for item in Q_REQUIRED_FLOWS + Q_OPTIONAL_FLOWS:
+        series: dict[str, models.DataPoint] = {}
+        if item == "da":
+            da = _q_da_series(ctx, flows_q, components, notes)
+            if da is None:
+                raise _QuarterlyUnavailable("da: a quarter has neither a total D&A concept nor Depreciation "
+                                            "(3-month or YTD)")
+            quarterly["da"] = da
+            continue
+        for q in flows_q:
+            dp = _q_flow(ctx, item, CHAINS[item], q, components)
+            if dp is None:
+                if item in Q_REQUIRED_FLOWS:
+                    raise _QuarterlyUnavailable(f"{item} for the quarter ending {q['end']} (Q{q['n']} FY{q['fy']}) "
+                                                f"not reported as a 3-month value and not derivable from YTD facts")
+                notes.append(f"quarterly {item} {q['end']} not reported -> quarterly {item} omitted (optional)")
+                series = {}
+                break
+            series[q["end"]] = dp
+        if series:
+            quarterly[item] = series
+
+    # instants at each of the 9 quarter ends
+    for k in ("nwc", "cash", "st_investments", "debt", "current_assets", "current_liabilities"):
+        quarterly[k] = {}
+    equity: dict[str, models.DataPoint] = {}
+    for q in cal:
+        e, fy = q["end"], q["fy"]
+        try:
+            debt, debt_comps, current_debt = _debt_at(ctx, e, LATEST_FORMS, fy, f"debt Q{e}")
+            ca = ctx.require("current_assets", CHAINS["current_assets"], e, LATEST_FORMS, "instant", fy)
+            cl = ctx.require("current_liabilities", CHAINS["current_liabilities"], e, LATEST_FORMS, "instant", fy)
+            cash = ctx.require("cash", CHAINS["cash"], e, LATEST_FORMS, "instant", fy)
+        except models.MissingDataError as err:
+            raise _QuarterlyUnavailable(f"balance sheet at {e}: {err.item} not reported") from None
+        sti = ctx.chain("st_investments", CHAINS["st_investments"], e, LATEST_FORMS, "instant", fy)
+        if sti is None:
+            sti = ctx.zero_point("st_investments", CHAINS["st_investments"], e, fy)
+            notes.append(f"nwc Q{e}: st_investments {NOT_REPORTED}")
+        cur_debt = sum(c.value for c in current_debt)
+        nwc_val = (ca.value - cash.value - sti.value) - (cl.value - cur_debt)
+        nwc_src = models.SourceRef(
+            source="derived",
+            description=(f"NWC at {e} = (AssetsCurrent {ca.value:,.0f} - cash {cash.value:,.0f} - ST investments "
+                         f"{sti.value:,.0f}) - (LiabilitiesCurrent {cl.value:,.0f} - current debt {cur_debt:,.0f}); "
+                         f"components in Fundamentals.components['nwc_Q{e}']"),
+            url=ctx.facts_url, retrieved_at=ctx.retrieved_at, concept="NWC", period_end=e)
+        quarterly["nwc"][e] = models.DataPoint("nwc", nwc_val, "$mm", nwc_src, fy)
+        quarterly["cash"][e], quarterly["st_investments"][e], quarterly["debt"][e] = cash, sti, debt
+        quarterly["current_assets"][e], quarterly["current_liabilities"][e] = ca, cl
+        components[f"nwc_Q{e}"] = [ca, cash, sti, cl] + current_debt
+        components[f"debt_Q{e}"] = debt_comps
+        eq = ctx.chain("equity", CHAINS["equity"], e, LATEST_FORMS, "instant", fy)
+        if eq is not None:
+            equity[e] = eq
+    if len(equity) == len(cal):
+        quarterly["equity"] = equity
+
+    # consistency: the 4 quarters of every complete FY in the window sum to the 10-K value
+    by_fy: dict[str, list[dict]] = {}
+    for q in flows_q:
+        if q["fy_end"]:
+            by_fy.setdefault(q["fy_end"], []).append(q)
+    for e, qs in by_fy.items():
+        if len(qs) != 4:
+            continue
+        fy = qs[0]["fy"]
+        for item in Q_REQUIRED_FLOWS + [i for i in Q_OPTIONAL_FLOWS if i in quarterly]:
+            ref = _annual_ref(ctx, item, e, fy)
+            if ref is None:
+                continue
+            vals = [quarterly[item][q["end"]].value for q in qs]
+            tot = sum(vals)
+            if abs(tot - ref) > _tol(ref, ref, *vals):
+                raise _QuarterlyUnavailable(f"{item} FY{fy}: 4 quarters sum to {tot:,.1f} but the 10-K reports "
+                                            f"{ref:,.1f} (> {Q_TOL:.1%})")
+
+    ttm: dict[str, models.DataPoint] = {}
+    last4 = [q["end"] for q in flows_q[-4:]]
+    for item in Q_REQUIRED_FLOWS + Q_OPTIONAL_FLOWS:
+        if item not in quarterly:
+            continue
+        vals = [quarterly[item][e] for e in last4]
+        src = models.SourceRef(
+            source="derived",
+            description=f"TTM {item} to {last4[-1]} = " + " + ".join(f"{e} ({v.value:,.1f})" for e, v in zip(last4, vals)),
+            url=ctx.facts_url, retrieved_at=ctx.retrieved_at, concept=f"TTM {item}", period_end=last4[-1],
+            period_start=vals[0].source.period_start)
+        ttm[item] = models.DataPoint(item, sum(v.value for v in vals), "$mm", src, int(last4[-1][:4]))
+    return [q["end"] for q in cal], quarterly, ttm, components, notes
+
+
 def extract(facts: dict, company: models.CompanyInfo, averaging_years: int = 3,
             facts_url: str = "", retrieved_at: str = "") -> models.Fundamentals:
     """Extract N+1 fiscal years of fundamentals and the latest balance sheet (SPEC B2)."""
@@ -606,7 +923,25 @@ def extract(facts: dict, company: models.CompanyInfo, averaging_years: int = 3,
     latest["diluted_shares"] = sh
     ctx.notes.append(f"latest balance sheet: {form} {accn}, period end {d}")
 
+    # ---------- quarterly layer (SPEC "Quarterly basis"); annual layer above is untouched ----------
+    basis, quarters, quarterly, ttm = "annual", [], {}, {}
+    n_notes, n_conflicts = len(ctx.notes), len(ctx.conflicts)
+    try:
+        quarters, quarterly, ttm, q_comps, q_notes = _build_quarterly(ctx, d)
+    except _QuarterlyUnavailable as why:
+        del ctx.notes[n_notes:]
+        del ctx.conflicts[n_conflicts:]
+        ctx.notes.append(f"{QUARTERLY_UNAVAILABLE} ({why}): {averaging_years}-year annual data used")
+        quarters, quarterly, ttm = [], {}, {}
+    else:
+        basis = "quarterly"
+        components.update(q_comps)
+        ctx.notes.extend(q_notes)
+        ctx.notes.append(f"quarterly basis: 8 fiscal quarters {quarters[1]}..{quarters[-1]} "
+                         f"(+ balance sheet at {quarters[0]}), TTM to {quarters[-1]}")
+
     return models.Fundamentals(
         company=company, fiscal_years=fiscal_years, annual=annual, latest=latest,
         components=components, revenue_5y_ago=revenue_5y_ago, conflicts=ctx.conflicts, notes=ctx.notes,
+        basis=basis, quarters=quarters, quarterly=quarterly, ttm=ttm,
     )
