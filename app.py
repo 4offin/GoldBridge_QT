@@ -17,22 +17,51 @@ from rdcf.blocks import assumptions as B3
 from rdcf.models import RdcfError
 from rdcf.sources import damodaran
 
-st.set_page_config(page_title="Reverse DCF · GB Quant", layout="wide")
+st.set_page_config(page_title="Reverse DCF · GB Quant", layout="wide", initial_sidebar_state="collapsed")
+
+# Responsive layout. Streamlit stacks columns below ~640 px; between 640 and 1100 px we let column rows wrap into
+# two per line instead of squeezing 3–4 narrow columns, and on phones we tighten paddings and font sizes.
+st.markdown("""
+<style>
+.block-container {max-width: 1280px; padding-top: 2.5rem; padding-bottom: 3rem;}
+@media (max-width: 1100px) {
+  div[data-testid="stHorizontalBlock"] {flex-wrap: wrap; row-gap: 0.75rem;}
+  div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {flex: 1 1 calc(50% - 1rem) !important;
+      min-width: 260px;}
+}
+@media (max-width: 640px) {
+  .block-container {padding-left: 1rem; padding-right: 1rem; padding-top: 1.5rem;}
+  h1 {font-size: 1.9rem !important;}
+  h2 {font-size: 1.35rem !important;}
+  h3 {font-size: 1.15rem !important;}
+  div[data-testid="stMetricValue"] {font-size: 1.6rem;}
+  div[data-testid="stHorizontalBlock"] > div[data-testid="stColumn"] {min-width: 100%;}
+  div[data-testid="stDataFrame"] {font-size: 0.8rem;}
+  /* key results: 2 x 2 grid on phones instead of 4 stacked rows */
+  .st-key-metrics div[data-testid="stHorizontalBlock"] {flex-direction: row !important; flex-wrap: wrap;}
+  .st-key-metrics div[data-testid="stColumn"] {min-width: calc(50% - 0.5rem) !important;
+      width: calc(50% - 0.5rem) !important; flex: 1 1 calc(50% - 0.5rem) !important;}
+  .st-key-metrics div[data-testid="stMetricLabel"] p {font-size: 0.8rem;}
+}
+</style>
+""", unsafe_allow_html=True)
+
 st.title("Reverse DCF")
 st.caption("What revenue growth over the next 5 years does today's share price imply? "
            "US 10-K filers, non-financial. The tool prepares numbers; the judgment stays with the analyst.")
 
 ss = st.session_state
 
-# ---------------- Step 1: load ----------------
-with st.sidebar:
-    st.header("1 · Company")
-    ticker = st.text_input("Ticker", value=ss.get("ticker", "MSFT")).strip().upper()
-    vdate = st.date_input("Valuation date", value=ss.get("vdate", date.today()), max_value=date.today())
-    years = st.radio("Averaging window (years)", [3, 5], index=0, horizontal=True)
-    load = st.button("Load data", type="primary", use_container_width=True)
-    st.divider()
-    if st.button("Refresh data (clear cache)", use_container_width=True):
+# ---------------- Step 1: load (in the main area so it is visible on phones) ----------------
+with st.container(border=True):
+    st.markdown("**1 · Company**")
+    c1, c2, c3 = st.columns([2, 2, 1.4])
+    ticker = c1.text_input("Ticker", value=ss.get("ticker", "MSFT")).strip().upper()
+    vdate = c2.date_input("Valuation date", value=ss.get("vdate", date.today()), max_value=date.today())
+    years = c3.radio("Averaging (years)", [3, 5], index=0, horizontal=True)
+    b1, b2 = st.columns([3, 1])
+    load = b1.button("Load data", type="primary", use_container_width=True)
+    if b2.button("Refresh data", use_container_width=True, help="Clear the download cache"):
         pipeline.refresh_cache()
         ss.pop("prep", None); ss.pop("result", None)
         st.success("Cache cleared. Load the data again.")
@@ -78,8 +107,12 @@ table = {labels.get(k, k): {f"FY{fy}": (dp.value if dp else None) for fy, dp in 
          for k, v in f.annual.items()}
 st.markdown("**Reported figures, $mm (SEC XBRL, 10-K)**")
 st.dataframe(pd.DataFrame(table).T, use_container_width=True)
-latest = {k: f"{dp.value:,.1f} {dp.unit} ({dp.source.form} {dp.source.period_end})" for k, dp in f.latest.items()}
-st.markdown("**Latest balance sheet / shares:** " + " · ".join(f"{k}: {v}" for k, v in latest.items()))
+latest_labels = {"debt": "Debt", "cash": "Cash", "st_investments": "Short-term investments",
+                 "diluted_shares": "Diluted shares (mm)"}
+st.markdown("**Latest balance sheet / shares**")
+st.dataframe(pd.DataFrame([{"Item": latest_labels.get(k, k), "Value": f"{dp.value:,.1f}",
+                            "As of": dp.source.period_end, "Form": dp.source.form or "derived"}
+                           for k, dp in f.latest.items()]).set_index("Item"), use_container_width=True)
 if f.conflicts:
     with st.expander(f"{len(f.conflicts)} restated / conflicting value(s) — latest filing used"):
         for cf in f.conflicts:
@@ -174,10 +207,10 @@ res = ss.get("result")
 if res:
     r, xlsx, log = res
     s, w, a = r.solve, r.wacc, r.assumptions
-    m1, m2, m3, m4 = st.columns(4)
+    m1, m2, m3, m4 = st.container(key="metrics").columns(4)
     m1.metric(f"Implied revenue growth, FY{a.base_year + 1}–FY{a.base_year + a.horizon}", f"{s.implied_growth:.1%}")
     m2.metric("Historical growth, last 5 years", f"{a.hist_cagr_5y:.1%}" if a.hist_cagr_5y is not None else "n/a",
-              delta=f"{s.implied_growth - a.hist_cagr_5y:+.1%} implied vs historical" if a.hist_cagr_5y is not None else None,
+              delta=f"{(s.implied_growth - a.hist_cagr_5y) * 100:+.1f} pp gap" if a.hist_cagr_5y is not None else None,
               delta_color="off")
     m3.metric("WACC", f"{w.wacc:.2%}", help=f"Ke {w.cost_of_equity:.2%} (β {w.levered_beta:.2f}), "
               f"Kd after tax {w.kd_aftertax:.2%}" if w.kd_aftertax is not None else f"Ke {w.cost_of_equity:.2%}")
@@ -188,17 +221,27 @@ if res:
                f"− cash ${w.cash:,.0f}mm. DCF EV at the implied growth: ${s.dcf_ev:,.0f}mm.")
 
     st.markdown("**Forecast, $mm**")
-    st.dataframe(pd.DataFrame([vars(row) for row in s.forecast]).set_index("fiscal_year").drop(columns="t").T,
-                 use_container_width=True)
+    st.write("")
+    fc_labels = {"revenue": "Revenue", "ebit": "EBIT", "nopat": "NOPAT", "da": "+ D&A", "capex": "− Capex",
+                 "delta_nwc": "− Δ working capital", "fcff": "FCFF", "discount_factor": "Discount factor",
+                 "pv_fcff": "PV of FCFF"}
+    fc = pd.DataFrame([vars(row) for row in s.forecast]).set_index("fiscal_year").drop(columns="t").T
+    fc.columns = [f"FY{y}" for y in fc.columns]
+    fc = fc.rename(index=fc_labels)
+    fc_fmt = fc.apply(lambda row: row.map(lambda v: f"{v:.3f}" if row.name == "Discount factor" else f"{v:,.0f}"),
+                      axis=1)
+    st.dataframe(fc_fmt, use_container_width=True)
     g1, g2 = st.columns(2)
     with g1:
-        st.markdown("**Implied growth: WACC × terminal growth**")
+        st.markdown("**Implied growth by WACC × terminal g**")
+        st.write("")
         grid = s.wacc_g_grid
         st.dataframe(pd.DataFrame([[f"{v:.1%}" if v is not None else "n/a" for v in row] for row in grid["values"]],
                                   index=[f"WACC {x:.2%}" for x in grid["wacc"]],
                                   columns=[f"g {x:.1%}" for x in grid["g"]]), use_container_width=True)
     with g2:
         st.markdown("**Implied growth by horizon**")
+        st.write("")
         st.dataframe(pd.DataFrame([{"Years": h["horizon"],
                                     "Implied growth": f"{h['implied_growth']:.1%}" if h["implied_growth"] is not None else "n/a",
                                     "TV share": f"{h['tv_share']:.0%}" if h["tv_share"] is not None else "n/a",
