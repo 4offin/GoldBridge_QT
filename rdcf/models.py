@@ -124,9 +124,12 @@ class Assumptions:
     hist_cagr_5y: Optional[float]
     yearly_ratios: dict[str, dict[int, float]] = field(default_factory=dict)  # ratio name -> fy -> value (for Excel)
     flags: list[str] = field(default_factory=list)
-    # Return on new invested capital in the terminal period (Damodaran: terminal reinvestment rate = g_T / ROIC).
-    # None = use WACC (growth after year H creates no value; conservative default).
-    terminal_roic: Optional[DataPoint] = None
+    # Historical ROIC = mean over the averaging window of NOPAT_y / average invested capital
+    # (equity + debt − cash − ST investments). None = not computable (e.g. equity not reported, IC ≤ 0): no stop.
+    historical_roic: Optional[DataPoint] = None
+    # Competitive advantage period after year H (McKinsey continuing value): years the company keeps earning
+    # historical_roic on new investment. 0 = returns fall to WACC right after year H (TV = NOPAT_{H+1} / WACC).
+    cap_years: int = 0
 
 
 @dataclass
@@ -176,6 +179,12 @@ class SolveResult:
     horizon_grid: list[dict]          # [{"horizon": 5, "implied_growth": .., "tv_share": .., "final_revenue": ..}]
     iterations: int
     flags: list[str] = field(default_factory=list)
+    # Market-implied years of growth at the historical 5y revenue CAGR (Mauboussin). None = not computable;
+    # implied_years_note says why (e.g. "historical growth n/a", "> 60 years", "price covered without growth").
+    implied_years_at_hist: Optional[float] = None
+    implied_years_note: str = ""
+    nopat_terminal: Optional[float] = None       # NOPAT_{H+1}
+    cap_value: Optional[float] = None            # McKinsey CAP term of the continuing value (undiscounted, at H)
 
 
 @dataclass

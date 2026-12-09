@@ -93,9 +93,22 @@ For t = 1..H (H = 5):
 - DA_t = Rev_t × da_pct; Capex_t = Rev_t × capex_pct; ΔNWC_t = (Rev_t − Rev_{t−1}) × nwc_pct
 - FCFF_t = NOPAT_t + DA_t − Capex_t − ΔNWC_t
 - DF_t = 1 / (1 + WACC)^t (end-of-year)
-- Terminal (Damodaran, user decision 2026-12-09): NOPAT_{H+1} = NOPAT_H × (1 + g_T); reinvestment rate = g_T / ROIC_T,
-  ROIC_T = Assumptions.terminal_roic or WACC if None; TV = NOPAT_{H+1} × (1 − g_T / ROIC_T) / (WACC − g_T); PV_TV = TV × DF_H.
-  Require ROIC_T > g_T (else SolveError).
+- Terminal value (user decision, replaces the analyst terminal-ROIC field): McKinsey continuing value with a
+  competitive advantage period (Koller et al., *Valuation*):
+  NOPAT_{H+1} = NOPAT_H × (1 + g_T)
+  CV = NOPAT_{H+1} / WACC + K × NOPAT_{H+1} × N × (ROIC − WACC) / (WACC × (1 + WACC)),  K = g_T / ROIC
+  N = Assumptions.cap_years (0–20, analyst slider, default 0), ROIC = Assumptions.historical_roic.
+  N = 0 or ROIC n/a → CV = NOPAT_{H+1} / WACC (identical to the previous default). ROIC ≤ 0 → treat as n/a.
+  PV_TV = CV × DF_H. Keep the check g_T < WACC.
+- Historical ROIC (B3; needs annual equity, debt, cash, st_investments from B2): for each FY y in the averaging window
+  IC_y = equity_y + debt_y − cash_y − st_investments_y (FY end); NOPAT_y = EBIT_y × (1 − tax_rate used by the model);
+  ROIC_y = NOPAT_y / ((IC_{y−1} + IC_y) / 2); historical ROIC = mean. Equity missing in any needed year or average
+  IC ≤ 0 → None + flag "Historical ROIC n/a (reason)" — never a stop.
+- Implied years at historical growth (B5, Mauboussin): with g = hist_cagr_5y fixed and the same terminal rule after the
+  growth period, find the horizon n (continuous) with DCF EV(n) = market EV: evaluate integer n = 0..60
+  (n = 0: EV = CV from NOPAT_0 × (1 + g_T), no explicit years), take the first crossing and interpolate linearly
+  between n−1 and n. Notes: hist n/a → None "historical growth n/a"; EV(0) ≥ market EV → 0 "price covered without
+  growth"; no crossing by 60 → None "> 60 years".
 - DCF EV = Σ FCFF_t × DF_t + PV_TV
 - Market EV = E + D − Cash
 - Solve g such that DCF EV = Market EV: bisection on [−0.5, 1.0], tolerance |diff| < 0.01 ($mm) or 200 iterations; if no sign change → `SolveError` with message.
