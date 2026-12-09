@@ -39,26 +39,38 @@ pretax  : IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsN
           IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments
 tax     : IncomeTaxExpenseBenefit
 da      : DepreciationDepletionAndAmortization, DepreciationAmortizationAndAccretionNet,
-          DepreciationAndAmortization, DepreciationAmortizationAndOther, Depreciation
+          DepreciationAndAmortization, DepreciationAmortizationAndOther (total D&A concepts).
+          If none is reported for the period (user decision 2026-12-09): D&A = Depreciation +
+          AmortizationOfIntangibleAssets (both annual duration facts for the same period). The
+          sum is a DataPoint with source="derived" (formula in description); both components with
+          their SEC SourceRefs are in Fundamentals.components["da_FY{year}"]. Depreciation present
+          but AmortizationOfIntangibleAssets absent -> Depreciation alone, amortization component =
+          0 and SourceRef.note "amortization not reported -> 0". No Depreciation either -> stop.
           (MSFT tags its cash-flow D&A line with a company-specific concept that is not in
-          companyfacts; it falls through to us-gaap:Depreciation = PP&E depreciation only,
-          excluding intangible amortization. WMT uses DepreciationAmortizationAndAccretionNet.)
+          companyfacts: MSFT FY2026 D&A = 34,300 + 4,700 = 39,000. WMT uses
+          DepreciationAmortizationAndAccretionNet.)
 capex   : PaymentsToAcquirePropertyPlantAndEquipment, PaymentsToAcquireProductiveAssets (NVDA)
 current_assets: AssetsCurrent; current_liabilities: LiabilitiesCurrent
 cash    : CashAndCashEquivalentsAtCarryingValue, CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents
 st_investments (optional, missing -> 0 noted): ShortTermInvestments, MarketableSecuritiesCurrent,
           AvailableForSaleSecuritiesDebtSecuritiesCurrent, OtherShortTermInvestments (KO's
           "Short-term investments" line; checked: KO cash 10,270 + 3,602 = tagged
-          CashCashEquivalentsAndShortTermInvestments 13,872 at 2025-12-31)
+          CashCashEquivalentsAndShortTermInvestments 13,872 at 2025-12-31),
+          AvailableForSaleSecuritiesDebtMaturitiesWithinOneYearFairValue (last; user decision
+          2026-12-09: NVDA stopped tagging MarketableSecuritiesCurrent during FY2026; this is the
+          current (<1 year) portion of AFS debt securities: NVDA 41,000 at 2026-07-26 (latest)
+          and 20,427 at the FY2026 end 2026-01-25 (NWC); FY2023–25 still MarketableSecuritiesCurrent.
+          AvailableForSaleSecuritiesDebtSecurities is NOT used — it includes the 1–5 year portion.)
 interest: InterestExpense, InterestExpenseNonoperating, InterestExpenseDebt.
           MSFT and NVDA switched from InterestExpense to InterestExpenseNonoperating after FY2024
           (identical values in the overlap years FY2023/FY2024); WMT reports only
           InterestExpenseDebt (debt interest; finance-lease interest is a separate concept and
           WMT debt below also excludes finance leases, so the pair is consistent).
           Cash-paid concepts (InterestPaid, InterestPaidNet) are never used.
-          Interest is required for every one of the N+1 years (checked after debt, so a company
-          with no debt at all stops on "debt"). AAPL has no interest-expense concept after FY2023
-          -> MissingDataError('interest', FY2026).
+          Interest is required only for the latest FY (all B4 uses; user decision 2026-12-09),
+          checked after debt, so a company with no debt at all stops on "debt". Earlier years are
+          extracted when reported, otherwise left out of annual["interest"] (note, no stop).
+          AAPL has no interest-expense concept after FY2023 -> MissingDataError('interest', FY2026).
 diluted shares: WeightedAverageNumberOfDilutedSharesOutstanding
 
 Debt (sum of components, never double counting) — evaluated per date
@@ -103,7 +115,7 @@ period_start/end, url=facts_url, retrieved_at). The human filing-index link
 https://www.sec.gov/Archives/edgar/data/{cik}/{accession without dashes}/ is appended to
 SourceRef.description (url keeps the machine source = companyfacts URL). Sums (debt, nwc) are
 DataPoints with source="derived"; their components are in Fundamentals.components
-("debt_latest", "debt_FY2026", "nwc_FY2026", ...).
+("debt_latest", "debt_FY2026", "nwc_FY2026", "da_FY2026" when D&A is Depreciation + Amortization).
 """
 from __future__ import annotations
 
@@ -141,7 +153,6 @@ CHAINS: dict[str, list[str]] = {
         "DepreciationAmortizationAndAccretionNet",
         "DepreciationAndAmortization",
         "DepreciationAmortizationAndOther",
-        "Depreciation",
     ],
     "capex": ["PaymentsToAcquirePropertyPlantAndEquipment", "PaymentsToAcquireProductiveAssets"],
     "interest": ["InterestExpense", "InterestExpenseNonoperating", "InterestExpenseDebt"],
@@ -156,6 +167,7 @@ CHAINS: dict[str, list[str]] = {
         "MarketableSecuritiesCurrent",
         "AvailableForSaleSecuritiesDebtSecuritiesCurrent",
         "OtherShortTermInvestments",
+        "AvailableForSaleSecuritiesDebtMaturitiesWithinOneYearFairValue",
     ],
     "diluted_shares": ["WeightedAverageNumberOfDilutedSharesOutstanding"],
 }
@@ -168,6 +180,8 @@ DEBT_ST_TOTAL = ["ShortTermBorrowings", "NotesAndLoansPayableCurrent"]
 DEBT_ST_PARTS = ["CommercialPaper", "OtherShortTermBorrowings"]
 ALL_DEBT_CONCEPTS = DEBT_NONCURRENT + DEBT_TOTAL_LT + DEBT_CURRENT + DEBT_ST_TOTAL + DEBT_ST_PARTS
 NOT_REPORTED = "not reported -> 0"
+DA_PARTS = ["Depreciation", "AmortizationOfIntangibleAssets"]
+AMORT_NOT_REPORTED = "amortization not reported -> 0"
 
 
 def _d(s: str) -> date:
@@ -224,11 +238,12 @@ class _Ctx:
         )
         return models.DataPoint(name=name, value=value, unit=unit_out, source=src, fiscal_year=fy)
 
-    def zero_point(self, name: str, concepts: list[str], end: str, fy: Optional[int]) -> models.DataPoint:
+    def zero_point(self, name: str, concepts: list[str], end: str, fy: Optional[int],
+                   note: str = NOT_REPORTED) -> models.DataPoint:
         src = models.SourceRef(
             source="SEC XBRL", description=f"{' / '.join('us-gaap:' + c for c in concepts)} not reported at {end}",
             url=self.facts_url, retrieved_at=self.retrieved_at,
-            concept="|".join("us-gaap:" + c for c in concepts), period_end=end, note=NOT_REPORTED,
+            concept="|".join("us-gaap:" + c for c in concepts), period_end=end, note=note,
         )
         return models.DataPoint(name=name, value=0.0, unit="$mm", source=src, fiscal_year=fy)
 
@@ -417,6 +432,32 @@ def _debt_at(ctx: _Ctx, end: str, forms: set, fy: Optional[int], label: str) -> 
     return models.DataPoint(name="debt", value=total, unit="$mm", source=src, fiscal_year=fy), comps, current
 
 
+def _da_at(ctx: _Ctx, end: str, fy: int) -> tuple[models.DataPoint, Optional[list[models.DataPoint]]]:
+    """D&A for the FY ending `end`: a total-D&A concept, else Depreciation + AmortizationOfIntangibleAssets.
+
+    Returns (da DataPoint, components or None when a total concept was used)."""
+    total = ctx.chain("da", CHAINS["da"], end, ANNUAL_FORMS, "annual", fy)
+    if total is not None:
+        return total, None
+    dep = ctx.select("da_depreciation", "Depreciation", end, ANNUAL_FORMS, "annual", fy)
+    if dep is None:
+        raise models.MissingDataError("da", ["us-gaap:" + c for c in CHAINS["da"] + DA_PARTS], fy,
+                                      f"Period end {end}: no total D&A concept and no Depreciation ({COMPONENT_ID}).")
+    amort = ctx.select("da_amortization", "AmortizationOfIntangibleAssets", end, ANNUAL_FORMS, "annual", fy)
+    note = ""
+    if amort is None:
+        amort = ctx.zero_point("da_amortization", ["AmortizationOfIntangibleAssets"], end, fy, AMORT_NOT_REPORTED)
+        note = AMORT_NOT_REPORTED
+        ctx.notes.append(f"da FY{fy}: {AMORT_NOT_REPORTED} (D&A = Depreciation only)")
+    desc = (f"D&A = us-gaap:Depreciation ({dep.value:,.0f}) + us-gaap:AmortizationOfIntangibleAssets "
+            f"({amort.value:,.0f}); no total D&A concept ({', '.join(CHAINS['da'])}) reported for this period; "
+            f"components in Fundamentals.components")
+    src = models.SourceRef(source="derived", description=desc, url=ctx.facts_url, retrieved_at=ctx.retrieved_at,
+                           concept="Depreciation + AmortizationOfIntangibleAssets", period_end=end,
+                           period_start=dep.source.period_start, note=note)
+    return models.DataPoint(name="da", value=dep.value + amort.value, unit="$mm", source=src, fiscal_year=fy), [dep, amort]
+
+
 def _snake(concept: str) -> str:
     out = ""
     for ch in concept:
@@ -452,14 +493,26 @@ def extract(facts: dict, company: models.CompanyInfo, averaging_years: int = 3,
     for e in ends:  # newest first, so an error names the latest missing year
         fy = fy_of[e]
         for item in FLOW_ITEMS:
-            if item != "interest":
+            if item == "da":
+                da, da_comps = _da_at(ctx, e, fy)
+                annual["da"][fy] = da
+                if da_comps is not None:
+                    components[f"da_FY{fy}"] = da_comps
+            elif item != "interest":
                 annual[item][fy] = ctx.require(item, CHAINS[item], e, ANNUAL_FORMS, "annual", fy)
 
         # debt before interest: with no debt at all the root cause reported is "debt"
         debt, debt_comps, current_debt = _debt_at(ctx, e, ANNUAL_FORMS, fy, f"debt FY{fy}")
         annual["debt"][fy] = debt
         components[f"debt_FY{fy}"] = debt_comps
-        annual["interest"][fy] = ctx.require("interest", CHAINS["interest"], e, ANNUAL_FORMS, "annual", fy)
+        if e == ends[0]:  # interest is required only for the latest FY (all B4 uses)
+            annual["interest"][fy] = ctx.require("interest", CHAINS["interest"], e, ANNUAL_FORMS, "annual", fy)
+        else:
+            it = ctx.chain("interest", CHAINS["interest"], e, ANNUAL_FORMS, "annual", fy)
+            if it is not None:
+                annual["interest"][fy] = it
+            else:
+                ctx.notes.append(f"interest FY{fy}: not reported -> omitted (only the latest FY is required)")
 
         ca = ctx.require("current_assets", CHAINS["current_assets"], e, ANNUAL_FORMS, "instant", fy)
         cl = ctx.require("current_liabilities", CHAINS["current_liabilities"], e, ANNUAL_FORMS, "instant", fy)

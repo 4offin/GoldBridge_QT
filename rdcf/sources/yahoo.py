@@ -24,6 +24,11 @@ from rdcf.sources.cache import FetchResult
 DAYS_BEFORE = 10
 
 
+def _today(tz) -> date:
+    """Current date at the exchange (separate function so tests can pin it)."""
+    return datetime.now(tz).date()
+
+
 def _unix(d: date) -> int:
     return int(datetime(d.year, d.month, d.day, tzinfo=timezone.utc).timestamp())
 
@@ -50,11 +55,16 @@ def close_price(ticker: str, on: date) -> tuple[float, date, str, FetchResult]:
         tz = ZoneInfo(meta["exchangeTimezoneName"])
     except Exception:
         tz = timezone(timedelta(seconds=int(meta.get("gmtoffset", 0))))
+    # User decision 2026-12-09: always use the last COMPLETED trading day. Today's bar (exchange time) may be an
+    # intraday price, so it is never used; for a valuation date of today the previous close is taken.
+    today_exchange = _today(tz)
     best: tuple[date, float] | None = None
     for ts, px in zip(stamps, closes):
         if px is None:
             continue
         d = datetime.fromtimestamp(ts, tz).date()
+        if d >= today_exchange:
+            continue
         if d <= on and (best is None or d >= best[0]):
             best = (d, float(px))
     if best is None:

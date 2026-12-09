@@ -61,7 +61,9 @@ if prep is None:
 
 c = prep.company
 st.subheader(f"{c.name} ({c.ticker})")
-st.write(f"CIK {c.cik} · SIC {c.sic} {c.sic_description} · fiscal year end {c.fiscal_year_end[:2]}/{c.fiscal_year_end[2:]}")
+st.write(f"CIK {c.cik} · SIC {c.sic or 'n/a'} {c.sic_description} · fiscal year end {c.fiscal_year_end[:2]}/{c.fiscal_year_end[2:]}")
+if not c.sic:
+    st.warning("SEC reports no SIC code: confirm this is not a financial company (financials are out of scope).")
 for p in prep.problems:
     st.warning(p)
 
@@ -109,6 +111,10 @@ with col1:
                             help=prep.price.source.description if prep.price else "Enter manually")
     tg = st.number_input("Terminal growth (%)", value=config.DEFAULT_TERMINAL_GROWTH * 100, step=0.1,
                          format="%.2f", help="Usual range 2–3% for US companies; must be below WACC.")
+    use_roic = st.checkbox("Set terminal ROIC (default: = WACC)",
+                           help="Return on new capital after year 5. Terminal reinvestment = g / ROIC (Damodaran). "
+                                "Default ROIC = WACC: growth after year 5 adds no value.")
+    roic = st.number_input("Terminal ROIC (%)", value=15.0, step=0.5, format="%.2f", disabled=not use_roic)
 with col2:
     st.markdown("**Discount rate inputs**")
     rf = st.number_input("Risk-free rate, 10y Treasury (%)", value=prep.rf.value * 100 if prep.rf else 0.0,
@@ -147,6 +153,7 @@ choices = pipeline.Choices(
     erp=_changed(erp, prep.erp.value if prep.erp else None),
     unlevered_beta=None if abs(beta - b) < 5e-5 else beta,
     terminal_growth=tg / 100,
+    terminal_roic=roic / 100 if use_roic else None,
     ratio_overrides={k: v / 100 for k, v in ratio_inputs.items()
                      if abs(v / 100 - getattr(preview, k).value) >= 5e-6},
 )

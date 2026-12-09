@@ -46,7 +46,8 @@ def sec(item, fy, value, unit="$mm", note="", acc=None, filed=None):
         period_start=f"{fy}-01-01" if item not in ("debt", "nwc") else "", note=note), fy)
 
 
-def make_run(*, overrides=None, tax_rates=None, with_rev5=True, with_sti=True, terminal_growth=0.025) -> RunResult:
+def make_run(*, overrides=None, tax_rates=None, with_rev5=True, with_sti=True, terminal_growth=0.025,
+             terminal_roic=None) -> RunResult:
     tax_rates = tax_rates or TAXR
     co = CompanyInfo("EXMP", 1, "Example Corp", "3571", "Electronic Computers", "1231", ["NASDAQ"],
                      SourceRef("SEC submissions", "company info", "https://data.sec.gov/submissions/CIK0000000001.json", TS))
@@ -85,7 +86,7 @@ def make_run(*, overrides=None, tax_rates=None, with_rev5=True, with_sti=True, t
         unlevered_beta=DataPoint("unlevered_beta", beta_u, "x", SourceRef("Damodaran betas.xls", "cash-corrected unlevered beta", "https://pages.stern.nyu.edu/y", TS, "Unlevered beta corrected for cash")),
         industry_firms=42,
     )
-    a = b3.build(fund, 3, terminal_growth, overrides)
+    a = b3.build(fund, 3, terminal_growth, overrides, terminal_roic=terminal_roic)
     w = b4.compute(fund, market, a.tax_rate.value)
     s = b5.solve(a, w)
     return RunResult("20261209-100000-EXMP", TS, "0.1.0", co, fund, market, a, w, s, ["synthetic run flag"])

@@ -5,7 +5,8 @@ reproduce the B5 SolveResult: Difference ≈ 0 ($1mm), WACC = WaccResult.wacc, T
 forecast = SolveResult.forecast. Failure criterion: any of these off, a formula pointing at an empty cell,
 a solver result hard-coded where a formula belongs, or a data point missing from the Sources sheet.
 Cases: normal (prototype numbers), analyst override (tax), clamped tax, missing data (no 5y-ago revenue,
-no ST investments).
+no ST investments), analyst terminal ROIC (Damodaran terminal value, user decision 2026-12-09).
+Terminal value: TV = NOPAT_{H+1} × (1 − g_T / ROIC_T) / (WACC − g_T); ROIC_T = WACC by default.
 """
 from __future__ import annotations
 
@@ -37,7 +38,7 @@ def base(tmp_path):
 
 def test_normal_case_matches_solver(base):
     run, wb, ws, n, ev = base
-    assert abs(run.solve.implied_growth - 0.11068) < 5e-4
+    assert abs(run.solve.implied_growth - 0.14587) < 5e-4
     assert abs(run.wacc.wacc - 0.0876) < 5e-4
     assert abs(run.wacc.levered_beta - 1.10) < 1e-9
     assert ws[n["ImpliedGrowth"]].value == pytest.approx(run.solve.implied_growth, rel=1e-14)  # xml float round-trip
@@ -92,7 +93,7 @@ def test_no_python_result_hardcoded(base):
     run, wb, ws, n, ev = base
     for nm in ["MarketCap", "Cash", "BetaLevered", "CostOfEquity", "KdPretax", "WACC", "EbitMargin", "TaxRate",
                "DaPct", "CapexPct", "NwcPct", "HistCAGR", "Gap", "SumPV", "TerminalValue", "PVTerminalValue",
-               "DCF_EV", "MarketEV", "Difference", "TVShare"]:
+               "DCF_EV", "MarketEV", "Difference", "TVShare", "TerminalROIC", "ReinvestmentRate", "NOPATTerminal"]:
         v = ws[n[nm]].value
         assert isinstance(v, str) and v.startswith("="), f"{nm} at {n[nm]} should be a formula, got {v!r}"
     s, w = run.solve, run.wacc
@@ -193,3 +194,40 @@ def test_missing_optional_data_marked_na(tmp_path):
     text = [c.value for row in ws.iter_rows() for c in row if isinstance(c.value, str)]
     assert "not reported → 0" in text
     assert any("n/a" in t and "historical" in t for t in text)
+
+
+def test_terminal_section_default_roic_is_wacc(base):
+    run, wb, ws, n, ev = base
+    assert run.assumptions.terminal_roic is None
+    roic = ws[n["TerminalROIC"]]
+    assert roic.value == f"={n['WACC']}"
+    src_text = " ".join(str(c.value) for c in ws[roic.row] if isinstance(c.value, str))
+    assert "default = WACC" in src_text
+    assert ev.value(n["TerminalROIC"]) == pytest.approx(run.wacc.wacc, rel=1e-12)
+    g_t = run.assumptions.terminal_growth.value
+    assert ev.value(n["ReinvestmentRate"]) == pytest.approx(g_t / run.wacc.wacc, rel=1e-12)
+    nopat_t = run.solve.forecast[-1].nopat * (1 + g_t)
+    assert ev.value(n["NOPATTerminal"]) == pytest.approx(nopat_t, rel=1e-12)
+    assert ev.value(n["TerminalValue"]) == pytest.approx(nopat_t / run.wacc.wacc, rel=1e-9)   # ROIC = WACC
+
+
+def test_analyst_terminal_roic_balances(tmp_path):
+    run = make_run(terminal_roic=0.20)
+    assert run.assumptions.terminal_roic.value == 0.20
+    wb, ws, n = _open(run, tmp_path)
+    cell = ws[n["TerminalROIC"]]
+    assert cell.value == 0.20
+    assert cell.fill.fgColor.rgb == "00FFFF00" and cell.font.color.rgb == "000000FF"
+    src_text = " ".join(str(c.value) for c in ws[cell.row] if isinstance(c.value, str))
+    assert "analyst assumption" in src_text
+    ev = Evaluator(ws)
+    assert abs(ev.value(n["Difference"])) < 1.0
+    assert ev.value(n["ReinvestmentRate"]) == pytest.approx(0.025 / 0.20, rel=1e-12)
+    assert ev.value(n["TerminalValue"]) == pytest.approx(run.solve.terminal_value, rel=1e-9)
+    assert ev.value(n["TVShare"]) == pytest.approx(run.solve.tv_share, rel=1e-9)
+    for row in ws.iter_rows():                      # all formulas still inside the evaluator subset
+        for c in row:
+            if isinstance(c.value, str) and c.value.startswith("="):
+                ev.value(c.coordinate)
+    assert any(dp is run.assumptions.terminal_roic for _, dp in all_datapoints(run))
+    assert 0.20 in [c.value for row in wb["Sources"].iter_rows() for c in row]

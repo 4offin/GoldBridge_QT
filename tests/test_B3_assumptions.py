@@ -117,3 +117,16 @@ def test_missing_line_stops():
     del annual["da"][2024]
     with pytest.raises(MissingDataError):
         assumptions.build(make_fund(annual))
+
+
+def test_terminal_roic_input():
+    a = assumptions.build(make_fund())
+    assert a.terminal_roic is None                       # None = WACC (applied in B5)
+    a = assumptions.build(make_fund(), terminal_roic=0.15)
+    dp = a.terminal_roic
+    assert dp.name == "terminal_roic" and dp.value == 0.15 and dp.unit == "rate"
+    assert dp.source.source == "analyst assumption"
+    assert dp.source.description == "Return on new capital in terminal period"
+    for bad in (0.0, -0.1, 1.0, 1.5):
+        with pytest.raises(RdcfError, match="Terminal ROIC"):
+            assumptions.build(make_fund(), terminal_roic=bad)

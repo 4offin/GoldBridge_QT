@@ -66,8 +66,8 @@ def test_missing_sic(monkeypatch, sec_routes, fixtures_dir):
     sub["sic"] = ""
     sec_routes["submissions/CIK0000789019"] = json.dumps(sub).encode()
     fake_fetch(monkeypatch, sec_routes)
-    with pytest.raises(ScopeError, match="no SIC"):
-        resolve_company("MSFT")
+    # user decision 2026-12-09: continue without SIC; the pipeline flags it
+    assert resolve_company("MSFT").sic == ""
 
 
 @pytest.mark.live

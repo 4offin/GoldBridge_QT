@@ -1,4 +1,14 @@
-"""B5 — DCF / reverse solve tests (golden case from the Excel prototype, offline)."""
+"""B5 — DCF / reverse solve tests (golden case from the Excel prototype, offline).
+
+Golden inputs (prototype): base revenue 50000 $mm (FY2025); 3y averages FY2023–FY2025 of EBIT margin,
+D&A %, capex %, NWC % (see GOLDEN); tax 17.67%; WACC 8.76% (Ke 9.15%, Kd 4% pre-tax, E 210000, D 15000);
+g_T 2.5%; market EV 210000 $mm; horizon 5.
+Terminal value (Damodaran, user decision 2026-12-09): TV = NOPAT_{H+1} × (1 − g_T/ROIC_T) / (WACC − g_T),
+ROIC_T = WACC by default (TV = NOPAT_{H+1} / WACC).
+Golden outputs (default ROIC = WACC): implied g 14.587%, TV share 75.45%, sum PV FCFF 51551 $mm.
+  (previous rule TV = FCFF_H(1+g_T)/(WACC−g_T): g 11.068%, TV share 77.35%, sum PV 47576.)
+With analyst ROIC_T = 20%: implied g 10.647%, TV share 77.56%, sum PV 47121 $mm.
+"""
 import dataclasses
 
 import pytest
@@ -37,9 +47,9 @@ def run():
 def test_golden_solve_growth():
     g, it = solver.solve_growth(MARKET_EV, **GOLDEN)
     r = solver.dcf_ev(g, **GOLDEN)
-    assert round(g, 4) == 0.1107 and g == pytest.approx(0.11068, abs=5e-5)
-    assert r["pv_tv"] / r["ev"] == pytest.approx(0.7735, abs=5e-4)
-    assert r["sum_pv"] == pytest.approx(47576, abs=1)
+    assert round(g, 4) == 0.1459 and g == pytest.approx(0.14587, abs=5e-5)
+    assert r["pv_tv"] / r["ev"] == pytest.approx(0.7545, abs=5e-4)
+    assert r["sum_pv"] == pytest.approx(47576 + 3975, abs=1)       # 51551
     assert abs(r["ev"] - MARKET_EV) < 0.01
 
 
@@ -47,11 +57,11 @@ def test_golden_full_pipeline(run):
     a, w, s = run
     assert w.wacc == pytest.approx(GOLDEN["wacc"], abs=1e-12)
     assert s.market_ev == pytest.approx(MARKET_EV)
-    assert s.implied_growth == pytest.approx(0.11068, abs=5e-5)
-    assert s.tv_share == pytest.approx(0.7735, abs=5e-4)
+    assert s.implied_growth == pytest.approx(0.14587, abs=5e-5)
+    assert s.tv_share == pytest.approx(0.7545, abs=5e-4)
     assert abs(s.difference) < 0.01
     assert [r.fiscal_year for r in s.forecast] == [2026, 2027, 2028, 2029, 2030]
-    assert any("terminal value" in f for f in s.flags)          # 77% > 75%
+    assert any("terminal value" in f for f in s.flags)          # 75.5% > 75%
 
 
 def test_forecast_row_identities():
@@ -121,3 +131,53 @@ def test_solve_error_terminal_ge_wacc(run):
 def test_solve_error_unreachable():
     with pytest.raises(SolveError, match="No implied growth"):
         solver.solve_growth(1e12, **GOLDEN)
+
+
+def test_default_roic_tv_is_nopat_over_wacc():
+    for g in (-0.05, 0.03, 0.12):
+        r = solver.dcf_ev(g, **GOLDEN)
+        nopat_t = r["rows"][-1].nopat * (1 + GOLDEN["terminal_growth"])
+        assert r["nopat_terminal"] == pytest.approx(nopat_t, rel=1e-14)
+        assert r["reinvestment_rate"] == pytest.approx(GOLDEN["terminal_growth"] / GOLDEN["wacc"], rel=1e-14)
+        assert r["tv"] == pytest.approx(nopat_t / GOLDEN["wacc"], rel=1e-12)
+        assert r == solver.dcf_ev(g, **GOLDEN, terminal_roic=GOLDEN["wacc"])   # None == explicit WACC
+
+
+def test_analyst_roic_raises_tv_and_lowers_implied_g(run):
+    a, w, s = run
+    base = solver.dcf_ev(0.05, **GOLDEN)
+    hi = solver.dcf_ev(0.05, **GOLDEN, terminal_roic=0.20)
+    assert hi["tv"] > base["tv"] and hi["reinvestment_rate"] == pytest.approx(0.125)
+    g, _ = solver.solve_growth(MARKET_EV, **GOLDEN, terminal_roic=0.20)
+    assert g == pytest.approx(0.10647, abs=5e-5)
+    a2 = b3.build(make_fund(), terminal_roic=0.20)
+    assert a2.terminal_roic.value == 0.20 and a2.terminal_roic.source.source == "analyst assumption"
+    s2 = solver.solve(a2, w)
+    assert s2.implied_growth == pytest.approx(g, abs=1e-9)
+    assert s2.implied_growth < s.implied_growth
+    assert s2.tv_share == pytest.approx(0.7756, abs=5e-4)
+    assert abs(s2.difference) < 0.01
+    # grids use the analyst ROIC in every cell; base cell = main solve
+    assert s2.wacc_g_grid["values"][2][2] == pytest.approx(s2.implied_growth, abs=1e-6)
+    assert s2.horizon_grid[0]["implied_growth"] == pytest.approx(s2.implied_growth)
+
+
+def test_grid_default_roic_follows_cell_wacc(run):
+    a, w, s = run
+    for i, wv in enumerate(s.wacc_g_grid["wacc"]):
+        for j, gt in enumerate(s.wacc_g_grid["g"]):
+            v = s.wacc_g_grid["values"][i][j]
+            if v is None:
+                continue
+            kw = dict(GOLDEN, wacc=wv, terminal_growth=gt)
+            assert solver.dcf_ev(v, **kw)["ev"] == pytest.approx(MARKET_EV, abs=0.01)   # ROIC_T = this WACC
+
+
+def test_roic_not_above_terminal_growth_errors(run):
+    a, w, _ = run
+    for roic in (0.025, 0.02):
+        with pytest.raises(SolveError, match="ROIC"):
+            solver.dcf_ev(0.05, **GOLDEN, terminal_roic=roic)
+        a2 = dataclasses.replace(a, terminal_roic=b3.build(make_fund(), terminal_roic=roic).terminal_roic)
+        with pytest.raises(SolveError, match="Terminal ROIC .* not above terminal growth"):
+            solver.solve(a2, w)

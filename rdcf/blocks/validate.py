@@ -31,11 +31,12 @@ def resolve_company(ticker: str) -> CompanyInfo:
     name = str(sub.get("name") or title)
     sic_raw = str(sub.get("sic") or "").strip()
     sic_desc = str(sub.get("sicDescription") or "")
+    # User decision 2026-12-09: no SIC code -> continue; the pipeline adds a flag asking the analyst to confirm
+    # the company is not a financial. CompanyInfo.sic is "" in that case.
     if not sic_raw.isdigit():
-        raise ScopeError(f"{norm} ({name}): SEC reports no SIC code, so the non-financial scope check cannot be "
-                         "verified. Out of scope in v1.")
+        sic_raw = ""
     lo, hi = config.FINANCIAL_SIC_RANGE
-    if lo <= int(sic_raw) <= hi:
+    if sic_raw and lo <= int(sic_raw) <= hi:
         raise ScopeError(f"{norm} ({name}) is a financial company (SIC {sic_raw} {sic_desc}). Financials are out of "
                          "scope: an FCFF DCF does not apply (debt is operating capital for banks/insurers).")
 

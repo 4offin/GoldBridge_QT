@@ -2,13 +2,15 @@
 
 Expected outcomes per company (fixtures in tests/fixtures/sec/facts_*.json.gz):
 - MSFT  success. Interest: InterestExpense through FY2024, InterestExpenseNonoperating after.
-        D&A falls through to us-gaap:Depreciation (MSFT's cash-flow D&A line is a custom tag).
+        D&A = Depreciation + AmortizationOfIntangibleAssets (no total D&A concept; MSFT's cash-flow
+        D&A line is a custom tag): FY2026 34,300 + 4,700 = 39,000, source "derived".
 - AAPL  MissingDataError('interest', FY2026): Apple stopped tagging interest expense after
         FY2023 (InterestExpense last in the FY2023 10-K; no replacement concept in companyfacts;
         cash-paid concepts are never used). Genuine gap; SPEC: D > 0 and interest missing -> stop.
         All other AAPL items extract (FY2026 revenue 478,834, EBIT 158,063, debt 80,111).
 - NVDA  success. Interest via InterestExpenseNonoperating for FY2025/26; capex via
-        PaymentsToAcquireProductiveAssets.
+        PaymentsToAcquireProductiveAssets; latest st_investments via
+        AvailableForSaleSecuritiesDebtMaturitiesWithinOneYearFairValue = 41,000 at 2026-07-26.
 - KO    success. Debt via LongTermDebtAndCapitalLeaseObligations(+Current) from FY2024,
         CommercialPaper + OtherShortTermBorrowings (ShortTermBorrowings in FY2022).
 - WMT   success. Interest via InterestExpenseDebt; DA via DepreciationAmortizationAndAccretionNet.
@@ -69,8 +71,9 @@ def test_real_company_success(ticker):
     assert r.annual["debt"][fy].value == pytest.approx(exp["debt"])
     assert r.annual["interest"][fy].value == pytest.approx(exp["interest"])
     assert r.annual["interest"][fy].source.concept == exp["interest_concept"]
-    for item in ["revenue", "ebit", "pretax", "tax", "da", "capex", "nwc", "debt", "interest"]:
+    for item in ["revenue", "ebit", "pretax", "tax", "da", "capex", "nwc", "debt"]:
         assert set(r.annual[item]) == set(r.fiscal_years), item
+    assert fy in r.annual["interest"] and set(r.annual["interest"]) <= set(r.fiscal_years)
     for y in r.fiscal_years:
         assert r.annual["ebit"][y].value < r.annual["revenue"][y].value
         assert r.annual["debt"][y].value >= 0
@@ -82,7 +85,11 @@ def test_real_company_success(ticker):
     assert r.revenue_5y_ago is not None
     # provenance on every XBRL DataPoint
     for item in ["revenue", "ebit", "pretax", "tax", "da", "capex", "interest"]:
-        for dp in r.annual[item].values():
+        for y, dp in r.annual[item].items():
+            if item == "da" and dp.source.source == "derived":  # Depreciation + Amortization sum
+                assert f"da_FY{y}" in r.components
+                assert dp.value == pytest.approx(sum(c.value for c in r.components[f"da_FY{y}"]))
+                continue
             s = dp.source
             assert s.source == "SEC XBRL" and s.concept.startswith("us-gaap:")
             assert s.form in ("10-K", "10-K/A") and s.accession and s.filed and s.period_end and s.period_start
@@ -105,7 +112,44 @@ def test_msft_debt_components_and_latest_quarter_shares():
     sh = r.latest["diluted_shares"].source
     assert sh.form == "10-Q"
     assert (b2._d(sh.period_end) - b2._d(sh.period_start)).days < 100  # quarterly value
-    assert r.annual["da"][2026].source.concept == "us-gaap:Depreciation"
+
+
+def test_msft_da_is_depreciation_plus_amortization():
+    f = _facts("MSFT")
+    r = b2.extract(f, _company("MSFT", f["cik"]), 3, URL, RET)
+    da = r.annual["da"][2026]
+    assert da.value == pytest.approx(34300.0 + 4700.0)
+    assert da.source.source == "derived"
+    assert "Depreciation" in da.source.description and "AmortizationOfIntangibleAssets" in da.source.description
+    comps = {c.source.concept: c for c in r.components["da_FY2026"]}
+    assert set(comps) == {"us-gaap:Depreciation", "us-gaap:AmortizationOfIntangibleAssets"}
+    assert comps["us-gaap:Depreciation"].value == pytest.approx(34300.0)
+    assert comps["us-gaap:AmortizationOfIntangibleAssets"].value == pytest.approx(4700.0)
+    for c in comps.values():
+        s = c.source
+        assert s.source == "SEC XBRL" and s.form in ("10-K", "10-K/A") and s.accession
+        assert s.period_start == "2025-07-01" and s.period_end == "2026-06-30"
+    assert r.annual["da"][2025].value == pytest.approx(22000.0 + 6000.0)
+
+
+def test_total_da_concept_has_no_components():
+    f = _facts("WMT")
+    r = b2.extract(f, _company("WMT", f["cik"]))
+    assert r.annual["da"][2026].source.concept == "us-gaap:DepreciationAmortizationAndAccretionNet"
+    assert not any(k.startswith("da_") for k in r.components)
+
+
+def test_nvda_st_investments_current_afs_maturities():
+    f = _facts("NVDA")
+    r = b2.extract(f, _company("NVDA", f["cik"]))
+    sti = r.latest["st_investments"]
+    assert sti.source.concept == "us-gaap:AvailableForSaleSecuritiesDebtMaturitiesWithinOneYearFairValue"
+    assert sti.source.period_end == "2026-07-26"
+    assert sti.value == pytest.approx(41000.0)
+    # earlier concepts win where present: FY2025 NWC uses MarketableSecuritiesCurrent
+    fy25 = {c.source.concept: c.value for c in r.components["nwc_FY2025"]}
+    assert fy25["us-gaap:MarketableSecuritiesCurrent"] == pytest.approx(34621.0)
+    assert "AvailableForSaleSecuritiesDebtSecurities" not in b2.CHAINS["st_investments"]
 
 
 def test_ko_short_term_borrowings_not_double_counted():
@@ -270,6 +314,58 @@ def test_synthetic_missing_required_item_stops():
     with pytest.raises(models.MissingDataError) as ei:
         b2.extract(f, _co())
     assert ei.value.item == "ebit" and ei.value.tried_concepts == ["us-gaap:OperatingIncomeLoss"]
+
+
+def test_synthetic_da_fallback_depreciation_without_amortization():
+    f = _synthetic()
+    g = f["facts"]["us-gaap"]
+    g["Depreciation"] = g.pop("DepreciationDepletionAndAmortization")
+    r = b2.extract(f, _co())
+    da = r.annual["da"][2024]
+    assert da.value == pytest.approx(65.0) and da.source.source == "derived"
+    assert da.source.note == b2.AMORT_NOT_REPORTED
+    comps = r.components["da_FY2024"]
+    assert [c.source.concept for c in comps] == ["us-gaap:Depreciation", "us-gaap:AmortizationOfIntangibleAssets"]
+    assert comps[1].value == 0 and comps[1].source.note == b2.AMORT_NOT_REPORTED
+
+
+def test_synthetic_da_fallback_with_amortization():
+    f = _synthetic()
+    g = f["facts"]["us-gaap"]
+    g["Depreciation"] = g.pop("DepreciationDepletionAndAmortization")
+    g["AmortizationOfIntangibleAssets"] = {"units": {"USD": [
+        _fact(7e6, e, s, filed=f"{2022 + i}-02-15", accn=f"0000000001-{25 + i}-000001")
+        for i, (s, e) in enumerate(YEARS)]}}
+    r = b2.extract(f, _co())
+    assert r.annual["da"][2024].value == pytest.approx(65.0 + 7.0)
+    assert r.annual["da"][2024].source.note == ""
+
+
+def test_synthetic_no_da_at_all_stops():
+    f = _synthetic()
+    del f["facts"]["us-gaap"]["DepreciationDepletionAndAmortization"]
+    with pytest.raises(models.MissingDataError) as ei:
+        b2.extract(f, _co())
+    assert ei.value.item == "da" and "us-gaap:Depreciation" in ei.value.tried_concepts
+
+
+def test_synthetic_interest_only_latest_required():
+    f = _synthetic()
+    L = f["facts"]["us-gaap"]["InterestExpense"]["units"]["USD"]
+    L[:] = [x for x in L if x["end"] == "2024-12-31"]  # earlier years lack interest
+    r = b2.extract(f, _co())
+    assert set(r.annual["interest"]) == {2024}
+    assert r.annual["interest"][2024].value == pytest.approx(13.0)
+    assert any("interest FY2021" in n for n in r.notes)
+
+
+def test_synthetic_interest_missing_latest_stops():
+    f = _synthetic()
+    L = f["facts"]["us-gaap"]["InterestExpense"]["units"]["USD"]
+    L[:] = [x for x in L if x["end"] != "2024-12-31"]
+    with pytest.raises(models.MissingDataError) as ei:
+        b2.extract(f, _co())
+    assert ei.value.item == "interest" and ei.value.fiscal_year == 2024
 
 
 def test_synthetic_interest_paid_never_used():

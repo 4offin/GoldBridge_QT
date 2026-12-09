@@ -5,6 +5,7 @@ Purpose:   turn extracted fundamentals into the operating assumptions of the DCF
            years), base revenue, terminal growth, historical 5-year revenue CAGR.
 Level:     1 Code (deterministic arithmetic, one right answer; no LLM).
 Inputs:    Fundamentals (B2) with N+1 fiscal years; averaging window N (I4); terminal growth (I5);
+           optional terminal ROIC (return on new capital after year H; None = WACC, set in B5);
            optional analyst overrides {ebit_margin, tax_rate, da_pct, capex_pct, nwc_pct}.
 Outputs:   Assumptions — every value a DataPoint with SourceRef ("derived" or "analyst override"),
            per-year ratios in yearly_ratios (for the Excel sheet), flags.
@@ -13,7 +14,8 @@ Failure:   - MissingDataError if a fiscal year needed for an average lacks a req
              (Rev0*m*(1-t) + Rev0*da - Rev0*capex, delta NWC = 0) <= 0. Checked on the final
              values used by the model (i.e. after overrides).
            - Tax rate average < 0 or > 0.35 (or undefined because pretax = 0) -> 0.25 used + flag.
-           - RdcfError for an unknown override key or an invalid averaging window.
+           - RdcfError for an unknown override key, an invalid averaging window, or a terminal ROIC
+             outside (0, 1).
 Spec:      SPEC.md section "B3 assumptions".
 """
 from __future__ import annotations
@@ -63,8 +65,12 @@ def build(
     averaging_years: int = config.DEFAULT_AVERAGING_YEARS,
     terminal_growth: float = config.DEFAULT_TERMINAL_GROWTH,
     overrides: Optional[dict[str, float]] = None,
+    terminal_roic: Optional[float] = None,
 ) -> Assumptions:
     overrides = dict(overrides or {})
+    if terminal_roic is not None and not (0 < terminal_roic < 1):
+        raise RdcfError(f"[{COMPONENT_ID}] Terminal ROIC must be between 0% and 100% (got {terminal_roic:.2%}). "
+                        f"Leave it empty to use WACC.")
     unknown = set(overrides) - set(OVERRIDE_KEYS)
     if unknown:
         raise RdcfError(f"[{COMPONENT_ID}] Unknown override(s): {', '.join(sorted(unknown))}. "
@@ -160,6 +166,12 @@ def build(
         description="terminal growth (I5)" + (" — tool default" if terminal_growth == config.DEFAULT_TERMINAL_GROWTH else " — set by analyst"),
     )
 
+    roic_dp: Optional[DataPoint] = None
+    if terminal_roic is not None:
+        roic_dp = DataPoint(name="terminal_roic", value=float(terminal_roic), unit="rate",
+                            source=SourceRef(source="analyst assumption",
+                                             description="Return on new capital in terminal period"))
+
     return Assumptions(
         averaging_years=averaging_years,
         horizon=config.DEFAULT_HORIZON,
@@ -174,4 +186,5 @@ def build(
         hist_cagr_5y=hist,
         yearly_ratios=yearly,
         flags=flags,
+        terminal_roic=roic_dp,
     )

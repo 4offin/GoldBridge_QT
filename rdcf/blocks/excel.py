@@ -7,14 +7,19 @@ Level:     1 Code (formatting and formulas, one right answer; no LLM).
 Inputs:    RunResult (models.py) — fundamentals (B2), market inputs (T2–T4), assumptions (B3),
            WACC (B4), solve result (B5), flags.
 Outputs:   .xlsx at `path` with sheets
-             1 "Reverse DCF"  sections 1 Market · 2 Historicals + averages · 3 WACC · 4 Terminal growth ·
+             1 "Reverse DCF"  sections 1 Market · 2 Historicals + averages · 3 WACC · 4 Terminal period
+                              (growth, ROIC on new capital, reinvestment rate) ·
                               5 Implied growth (the answer) · 6 Forecast · 7 Check. Flags under the title.
              2 "Sensitivity"  WACC × terminal-growth grid and horizon table (B5 values, not formulas).
              3 "Sources"      one row per DataPoint used + Conflicts table (both sides with filings).
              4 "Run log"      run id, timestamps, tool version, inputs, retrievals, flags.
            Colours: yellow fill = analyst-adjustable input; blue font = sourced number or solver result;
            black = formula. Arial everywhere. Every hard-coded sourced number has a short Source text.
-           Workbook defined names point to the key cells (ImpliedGrowth, Difference, WACC, TVShare, …).
+           Workbook defined names point to the key cells (ImpliedGrowth, Difference, WACC, TVShare,
+           TerminalROIC, ReinvestmentRate, NOPATTerminal, …).
+Terminal:  Damodaran (user decision 2026-12-09): NOPAT_{H+1} = NOPAT_H × (1 + g_T); reinvestment rate =
+           g_T / ROIC_T; TV = NOPAT_{H+1} × (1 − reinvestment rate) / (WACC − g_T). ROIC_T cell is the formula
+           =WACC (default, note "default = WACC") or the analyst value (yellow, blue, with source).
 Rules:     - An assumption that is not the plain average of the years shown (analyst override, tax-rate
              clamp, or any other difference) is written as the USED value (blue) with a comment saying
              why; otherwise the "used" cell is an AVERAGE formula. The workbook therefore always uses
@@ -181,7 +186,8 @@ def all_datapoints(run: RunResult) -> list[tuple[str, DataPoint]]:
         out.append(("Market inputs", dp))
     if run.wacc.interest is not None and not any(dp is run.wacc.interest for _, dp in out):
         out.append(("WACC: interest", run.wacc.interest))
-    for dp in (a.base_revenue, a.ebit_margin, a.tax_rate, a.da_pct, a.capex_pct, a.nwc_pct, a.terminal_growth):
+    extra = [a.terminal_roic] if a.terminal_roic is not None else []
+    for dp in (a.base_revenue, a.ebit_margin, a.tax_rate, a.da_pct, a.capex_pct, a.nwc_pct, a.terminal_growth, *extra):
         if any(dp is x for _, x in out):
             continue
         out.append(("Assumptions", dp))
@@ -224,7 +230,7 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     # ---- title + flags
     put("A1", f"Reverse DCF — {co.name} ({co.ticker})", TITLE)
     put("A2", f"Question: what revenue growth over the next {h} years does the share price on "
-              f"{m.valuation_date.isoformat()} imply?  Evidence only — no target price, no recommendation.", SUB)
+              f"{m.valuation_date.isoformat()} imply?  Evidence only — no valuation verdict, no recommendation.", SUB)
     put("A3", "Yellow = analyst input (adjustable). Blue = number from a source or the solver. Black = formula. "
               "$mm except per-share and share count (mm).", SUB)
     put("A4", f"Run {run.run_id} · created {run.created_at} · tool v{run.tool_version} · details: sheets Sources, Run log", SUB)
@@ -440,8 +446,8 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     put(f"C{r}", f"={ke_r}*{we_r}+{kda_r}*{wd_r}", BOLD, PCT2, RESULT, BOX)
     wacc_r = f"C{r}"; names["WACC"] = wacc_r; r += 2
 
-    # ---- 4 Terminal growth
-    section(r, f"4  Terminal growth (after year {h})")
+    # ---- 4 Terminal period
+    section(r, f"4  Terminal period (after year {h})")
     r += 1
     put(f"A{r}", "Terminal growth rate")
     put(f"C{r}", a.terminal_growth.value, BLUE, PCT, YELLOW, BOX)
@@ -450,6 +456,21 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     put(f"A{r}", "Sanity check")
     put(f"C{r}", f'=IF({gt_r}>={wacc_r},"Error: must be below WACC",IF({gt_r}>{rf_r},"Above risk-free rate: too high","OK"))', BOLD)
     src(r, "rule of thumb: terminal growth should not exceed the risk-free rate")
+    r += 1
+    put(f"A{r}", "Return on new capital in terminal period (ROIC)")
+    if a.terminal_roic is None:
+        put(f"C{r}", f"={wacc_r}", FONT, PCT, border=BOX)
+        src(r, "default = WACC: growth after year " f"{h} creates no value (TV = NOPAT next year / WACC)")
+    else:
+        put(f"C{r}", a.terminal_roic.value, BLUE, PCT, YELLOW, BOX)
+        src(r, f"{a.terminal_roic.source.source}: {a.terminal_roic.source.description}")
+    roic_r = f"C{r}"; names["TerminalROIC"] = roic_r; r += 1
+    put(f"A{r}", "Reinvestment rate = terminal growth / ROIC")
+    put(f"C{r}", f"={gt_r}/{roic_r}", FONT, PCT, border=BOX)
+    src(r, "Damodaran: share of NOPAT reinvested to grow at the terminal rate")
+    rr_r = f"C{r}"; names["ReinvestmentRate"] = rr_r; r += 1
+    put(f"A{r}", "ROIC check")
+    put(f"C{r}", f'=IF({roic_r}<={gt_r},"Error: ROIC must be above terminal growth","OK")', BOLD)
     r += 2
 
     # ---- 5 Answer (cells referenced before they are known → reserve rows)
@@ -525,8 +546,11 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     put(f"A{r}", f"Sum of PV of FCFF, years 1–{h}")
     put(f"C{r}", f"=SUM({fc[1]}{R['pv']}:{last}{R['pv']})", FONT, USD, border=BOX)
     spv_r = f"C{r}"; names["SumPV"] = spv_r; r += 1
-    put(f"A{r}", f"Terminal value at end of FY{base_fy + h} = FCFF × (1 + g) / (WACC − g)")
-    put(f"C{r}", f"={last}{R['fcff']}*(1+{gt_r})/({wacc_r}-{gt_r})", FONT, USD, border=BOX)
+    put(f"A{r}", f"NOPAT FY{base_fy + h + 1} = NOPAT FY{base_fy + h} × (1 + terminal growth)")
+    put(f"C{r}", f"={last}{R['nopat']}*(1+{gt_r})", FONT, USD, border=BOX)
+    nopt_r = f"C{r}"; names["NOPATTerminal"] = nopt_r; r += 1
+    put(f"A{r}", f"Terminal value at end of FY{base_fy + h} = NOPAT × (1 − reinvestment rate) / (WACC − g)")
+    put(f"C{r}", f"={nopt_r}*(1-{rr_r})/({wacc_r}-{gt_r})", FONT, USD, border=BOX)
     tv_r = f"C{r}"; names["TerminalValue"] = tv_r; r += 1
     put(f"A{r}", "PV of terminal value")
     put(f"C{r}", f"={tv_r}*{last}{R['df']}", FONT, USD, border=BOX)
@@ -567,8 +591,10 @@ def _sensitivity_sheet(ws, run: RunResult) -> None:
     sr, a = run.solve, run.assumptions
     put("A1", "Sensitivity of the implied revenue growth", TITLE)
     put("A2", "Values computed by the tool (B5) with the same model as sheet 'Reverse DCF' (bisection solve for each cell); "
-              "they are values, not live formulas. 'n/a' = terminal growth ≥ WACC or no solution in [−50%, 100%].", SUB)
-    put("A3", "Shaded cell = base case (the inputs on the model sheet).", SUB)
+              "they are values, not live formulas. 'n/a' = terminal growth ≥ WACC (or ≥ terminal ROIC) or no solution in [−50%, 100%].", SUB)
+    roic_txt = ("Terminal ROIC = WACC of each row (default)." if a.terminal_roic is None
+                else f"Terminal ROIC = {a.terminal_roic.value:.2%} (analyst assumption) in every cell.")
+    put("A3", "Shaded cell = base case (the inputs on the model sheet). " + roic_txt, SUB)
 
     grid = sr.wacc_g_grid or {}
     waccs, gs, vals = grid.get("wacc", []), grid.get("g", []), grid.get("values", [])
@@ -688,6 +714,8 @@ def _runlog_sheet(ws, run: RunResult) -> None:
         ("Valuation date (I2)", m.valuation_date.isoformat(), None),
         ("Share price (I3)", m.price.value, USD_SH), ("Averaging window, years (I4)", a.averaging_years, "0"),
         ("Horizon, years", a.horizon, "0"), ("Terminal growth (I5)", a.terminal_growth.value, PCT2),
+        ("Terminal ROIC", "= WACC (default)" if a.terminal_roic is None else a.terminal_roic.value,
+         None if a.terminal_roic is None else PCT2),
         ("Industry (I6)", f"{m.industry} ({m.industry_firms} firms)", None),
         ("Risk-free rate (I8)", m.rf.value, PCT2), ("Equity risk premium (I8)", m.erp.value, PCT2),
         ("Unlevered beta (I8)", m.unlevered_beta.value, BETA_FMT),

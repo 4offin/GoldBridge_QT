@@ -53,6 +53,7 @@ class Choices:
     erp: Optional[float] = None
     unlevered_beta: Optional[float] = None
     terminal_growth: float = config.DEFAULT_TERMINAL_GROWTH
+    terminal_roic: Optional[float] = None      # None = WACC (Damodaran default)
     ratio_overrides: dict[str, float] = field(default_factory=dict)
 
 
@@ -152,7 +153,8 @@ def run(prep: Prepared, choices: Choices, output_dir: Path = config.OUTPUT_DIR,
                           industry=choices.industry, unlevered_beta=beta_dp, industry_firms=n_firms)
 
     a = B3.build(fund, averaging_years=prep.averaging_years, terminal_growth=choices.terminal_growth,
-                 overrides=choices.ratio_overrides or None)                 # B3
+                 overrides=choices.ratio_overrides or None,
+                 terminal_roic=choices.terminal_roic)                       # B3
     w = B4.compute(fund, market, a.tax_rate.value)                         # B4
     s = B5.solve(a, w)                                                     # B5
 
@@ -164,6 +166,8 @@ def run(prep: Prepared, choices: Choices, output_dir: Path = config.OUTPUT_DIR,
         flags.append(f"Industry changed by analyst: {prep.industry} -> {choices.industry}.")
     if price.source.source == "analyst override":
         flags.append("Share price entered by analyst.")
+    if not prep.company.sic:
+        flags.append("SEC reports no SIC code: confirm the company is not a financial (financials are out of scope).")
     flags += prep.problems
 
     now = datetime.now(timezone.utc)
