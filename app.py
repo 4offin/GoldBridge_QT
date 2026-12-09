@@ -105,8 +105,20 @@ labels = {"revenue": "Revenue", "ebit": "EBIT", "pretax": "Pre-tax income", "tax
           "equity": "Equity (FY end)", "interest": "Interest expense"}
 table = {labels.get(k, k): {f"FY{fy}": (dp.value if dp else None) for fy, dp in v.items()}
          for k, v in f.annual.items()}
-st.markdown("**Reported figures, $mm (SEC XBRL, 10-K)**")
-st.dataframe(pd.DataFrame(table).T.style.format("{:,.0f}", na_rep="–"), use_container_width=True)
+if f.basis == "quarterly":
+    q_items = ["revenue", "ebit", "pretax", "tax", "net_income", "da", "capex", "nwc"]
+    q_ends = f.quarters[1:]   # the first quarter end is only the opening balance for ΔNWC
+    q_table = {labels.get(k, k): {qe: (f.quarterly.get(k, {}).get(qe).value
+                                      if f.quarterly.get(k, {}).get(qe) else None) for qe in q_ends}
+               for k in q_items if k in f.quarterly}
+    st.markdown(f"**Last 8 quarters, $mm (SEC XBRL, 10-Q/10-K)** — model base = TTM to {q_ends[-1]}, "
+                "ratios = 8-quarter totals")
+    st.dataframe(pd.DataFrame(q_table).T.style.format("{:,.0f}", na_rep="–"), use_container_width=True)
+    with st.expander("Annual figures (10-K) — used for historical growth and ROIC"):
+        st.dataframe(pd.DataFrame(table).T.style.format("{:,.0f}", na_rep="–"), use_container_width=True)
+else:
+    st.markdown("**Reported figures, $mm (SEC XBRL, 10-K)** — quarterly data unavailable, 3-year annual basis")
+    st.dataframe(pd.DataFrame(table).T.style.format("{:,.0f}", na_rep="–"), use_container_width=True)
 latest_labels = {"debt": "Debt", "cash": "Cash", "st_investments": "Short-term investments",
                  "diluted_shares": "Diluted shares (mm)"}
 st.markdown("**Latest balance sheet / shares**")
@@ -190,7 +202,7 @@ with st.expander("Advanced settings (market inputs, discount rate, current ratio
         if n_firms < config.MIN_INDUSTRY_FIRMS:
             st.warning("Few firms in this industry: beta is unreliable.")
     with a3:
-        st.markdown(f"**Current ratios ({prep.averaging_years}-year averages)**")
+        st.markdown("**Current ratios (" + ("last 8 quarters" if f.basis == "quarterly" else f"{prep.averaging_years}-year averages") + ")**")
         if pm == "ebit_margin":
             ratio_defs = [("ebit_margin", "EBIT margin"), ("tax_rate", "Tax rate"), ("da_pct", "D&A % revenue"),
                           ("capex_pct", "Capex % revenue"), ("nwc_pct", "NWC % revenue")]
@@ -250,13 +262,19 @@ if res:
     r, xlsx, log = res
     s, w, a = r.solve, r.wacc, r.assumptions
     gl, ml = G_LABELS[a.growth_metric], P_LABELS[a.profit_metric]
-    last_high = a.base_year + a.high_growth_years
-    path_txt = (f"then fading to {a.terminal_growth.value:.1%} by FY{a.base_year + a.horizon}"
+    from datetime import date as _d
+    _be = _d.fromisoformat(a.base_period_end) if a.base_period_end else _d(a.base_year, 12, 31)
+
+    def yr(t: int) -> str:
+        """Label for forecast year t: the 12 months ending t years after the base date."""
+        return f"Y{t} (to {_be.replace(year=_be.year + t):%b %Y})"
+    base_txt = (f"base = TTM to {_be:%b %Y}" if a.basis == "quarterly" else f"base = FY to {_be:%b %Y}")
+    path_txt = (f"then fading to {a.terminal_growth.value:.1%} by {yr(a.horizon)}"
                 if a.high_growth_years < a.horizon else "constant over the horizon")
     rate_name = "Cost of equity" if s.valuation_basis == "equity" else "WACC"
     k1, k2, k5, k3, k4 = st.container(key="metrics").columns(5)
-    k1.metric(f"Implied {gl.lower()} growth, FY{a.base_year + 1}–FY{last_high}", f"{s.implied_growth:.1%}",
-              help=f"Growth of {gl.lower()} for the first {a.high_growth_years} years, {path_txt}.")
+    k1.metric(f"Implied {gl.lower()} growth, years 1–{a.high_growth_years}", f"{s.implied_growth:.1%}",
+              help=f"Growth of {gl.lower()} for the first {a.high_growth_years} years ({base_txt}), {path_txt}.")
     k2.metric(f"Historical {gl.lower()} growth" + (f", last {a.hist_growth_years}y" if a.hist_growth_years else ""),
               f"{a.hist_growth_metric:.1%}" if a.hist_growth_metric is not None else "n/a")
     k5.metric("Years of historical growth priced in",
@@ -286,7 +304,8 @@ if res:
     if a.growth_metric != "revenue":
         rows[gl] = [f"{x.metric:,.0f}" if x.metric is not None else "–" for x in s.forecast]
     rows[flow_name] = [f"{x.fcff:,.0f}" for x in s.forecast]
-    st.dataframe(pd.DataFrame(rows, index=[f"FY{x.fiscal_year}" for x in s.forecast]).T, use_container_width=True)
+    st.caption(base_txt + (". Ratios: last 8 quarters." if a.basis == "quarterly" else ". Ratios: last 3 fiscal years."))
+    st.dataframe(pd.DataFrame(rows, index=[yr(x.t) for x in s.forecast]).T, use_container_width=True)
 
     st.markdown(f"**Value per share: {gl.lower()} growth × target {ml.lower()}** — price ${r.market.price.value:,.2f}; "
                 "cells within ±5% of the price are highlighted")
