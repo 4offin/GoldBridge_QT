@@ -131,6 +131,15 @@ class Assumptions:
     # historical_roic on new investment. 0 = returns fall to WACC right after year H (TV = NOPAT_{H+1} / WACC).
     cap_years: int = 0
     high_growth_years: int = 3        # years at the solved growth g, then linear fade to g_T by `horizon`
+    # ---- analyst-selected metric pair (SPEC "Metric modes") ----
+    growth_metric: str = "revenue"    # "revenue" | "ebit" | "fcf" | "oe"   (what grows at the solved g)
+    profit_metric: str = "ebit_margin"  # "ebit_margin" | "fcf_margin" | "oe_margin"  (which margin; defines the flow valued)
+    fcf_margin: Optional[DataPoint] = None   # current FCFF / revenue (averaging-window mean)
+    oe_margin: Optional[DataPoint] = None    # current owner earnings (≈ net income) / revenue (window mean)
+    target_margin: Optional[DataPoint] = None  # target of the profit metric, reached linearly by year M; default = current
+    base_metric: Optional[DataPoint] = None  # base-year value of the growth metric (revenue, EBIT, FCFF or net income)
+    hist_growth_metric: Optional[float] = None  # historical CAGR of the growth metric (revenue: 5y; others: window)
+    hist_growth_years: Optional[int] = None     # years that CAGR spans
 
 
 @dataclass
@@ -160,9 +169,12 @@ class ForecastRow:
     da: float
     capex: float
     delta_nwc: float
-    fcff: float
+    fcff: float                       # the flow being valued: FCFF (EBIT / FCF modes) or owner earnings (OE mode)
     discount_factor: float
     pv_fcff: float
+    growth: Optional[float] = None    # growth of the growth metric in year t
+    margin: Optional[float] = None    # profit-metric margin in year t
+    metric: Optional[float] = None    # value of the growth metric in year t
 
 
 @dataclass
@@ -184,6 +196,10 @@ class SolveResult:
     # implied_years_note says why (e.g. "historical growth n/a", "> 60 years", "price covered without growth").
     implied_years_at_hist: Optional[float] = None
     implied_years_note: str = ""
+    growth_margin_grid: dict = field(default_factory=dict)  # {"growth":[..],"margin":[..],"values":[[$/share|None]],"price":p}
+    valuation_basis: str = "EV"                  # "EV" (compare with enterprise value, discount at WACC) | "equity" (OE mode, Ke)
+    discount_rate: Optional[float] = None        # WACC or Ke actually used
+    value_per_share: Optional[float] = None      # DCF value per share at the implied growth (= price after solve)
     nopat_terminal: Optional[float] = None       # NOPAT_{H+1}
     cap_value: Optional[float] = None            # McKinsey CAP term of the continuing value (undiscounted, at H)
 

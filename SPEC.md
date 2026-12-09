@@ -120,3 +120,48 @@ For t = 1..H (H = 10; user decision: 10 years with fade):
 
 ## Units
 $mm for money (convert XBRL USD by /1e6), shares in mm, rates as decimals.
+
+## Metric modes, target margin and growth path settings (user decisions 2026-12-09, supersede the B5 model where they differ)
+
+Analyst choices (all optional; defaults reproduce the previous model exactly):
+- **Growth metric G** ∈ {revenue (default), ebit, fcf, oe}: the line that grows at the solved g along the growth path.
+- **Profit metric P** ∈ {ebit_margin (default), fcf_margin, oe_margin}: which margin is modelled; it also fixes the flow valued.
+- **Target margin m\*** for P: P's margin moves linearly from the current margin m0 to m\* over years 1..M and stays at m\*
+  afterwards: m_t = m0 + (m\* − m0) × min(t, M)/M. Default m\* = m0 (constant margin).
+- **Growth path**: horizon H ∈ {5, 10} (default 10); fade on/off (default on); M = high-growth years (default 3, 1 ≤ M ≤ H).
+  Fade off → M = H (constant g). Path rule unchanged: g_t = g for t ≤ M, then linear to g_T at t = H.
+
+Current margins (B3, mean over the averaging window, each year y):
+- ebit_margin_y = EBIT_y / Rev_y (existing)
+- fcf_margin_y = FCFF_y / Rev_y, FCFF_y = EBIT_y × (1 − tax used) + DA_y − Capex_y − (NWC_y − NWC_{y−1})
+- oe_margin_y = NetIncome_y / Rev_y. Owner earnings ≈ net income (maintenance capex assumed = D&A, stated in output).
+  Net income from SEC (`NetIncomeLoss`, then `ProfitLoss`); B2 extracts it optionally; missing when P = oe_margin or
+  G = oe → MissingDataError (stop rule).
+
+Base value of G (latest FY): revenue_0, EBIT_0, FCFF_0 (formula above), NetIncome_0. If G ≠ revenue and base ≤ 0 →
+NegativeEconomicsError("base <metric> ≤ 0: growth in % is undefined — choose Revenue as the growth metric").
+
+Revenue path:
+- G = revenue: Rev_t = Rev_{t−1} × (1 + g_t).
+- G = X ≠ revenue: X_t = X_{t−1} × (1 + g_t), X_0 = base; Rev_t = X_t / mX_t, where mX_t = the P path if X is P's metric
+  (ebit↔ebit_margin, fcf↔fcf_margin, oe↔oe_margin), else X's current margin held constant.
+
+Flow valued, discounting, comparison and terminal value by P:
+| P | Flow_t | Rate | Compared with | Terminal at H |
+|---|---|---|---|---|
+| ebit_margin | FCFF_t = Rev_t·m_t·(1−tax) + Rev_t·da − Rev_t·capex − (Rev_t − Rev_{t−1})·nwc | WACC | market EV | McKinsey CV on NOPAT_{H+1} = Rev_H·m_H·(1−tax)·(1+g_T) (CAP slider active) |
+| fcf_margin | FCFF_t = Rev_t·f_t | WACC | market EV | Gordon: Flow_H·(1+g_T)/(WACC − g_T); CAP forced 0 + flag if set |
+| oe_margin | OE_t = Rev_t·o_t (equity flow) | Ke | market cap | Gordon: OE_H·(1+g_T)/(Ke − g_T); CAP forced 0 + flag if set |
+Solve g so that value = market value (EV or market cap). Value per share = (EV − debt + cash)/shares or equity/shares.
+
+Historical growth of G: revenue → 5y CAGR (existing); ebit / fcf / oe → CAGR over the averaging window
+(first to last FY; None if either end ≤ 0). Implied years at historical growth: same mode, constant margins, constant
+historical growth of G for n years (existing rule).
+
+Grids:
+- Growth × target margin (replaces the horizon grid): rows g = g\* + {−9, −6, −3, 0, +3, +6, +9} pp; columns
+  m\* = m0 + k·step, k = −3..3, step = max(0.5 pp, |m0|/8 rounded to 0.5 pp), drop columns with m\* ≤ 0 for ebit/oe;
+  cell = DCF value per share at (g, m\*) with all other settings unchanged; None if invalid.
+- Discount-rate × g_T grid: as before, on WACC (EBIT/FCF modes) or Ke (OE mode).
+Excel: the growth × target-margin grid is a live Excel Data Table whose row/column input cells are the ImpliedGrowth
+and TargetMargin input cells (both constants); the discount-rate grid stays as values.
