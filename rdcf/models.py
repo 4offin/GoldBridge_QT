@@ -1,0 +1,192 @@
+"""Shared data contracts for all Reverse DCF components (see SPEC.md).
+
+Every component imports from here; do not redefine these types elsewhere.
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass, field, asdict
+from datetime import date
+from typing import Optional
+
+
+# ---------- errors (each carries a message suitable for the analyst) ----------
+class RdcfError(Exception):
+    """Base error; str(e) is shown to the analyst."""
+
+
+class ScopeError(RdcfError):
+    """Request is outside the tool's scope (financials, foreign filer, unknown ticker, ...)."""
+
+
+class MissingDataError(RdcfError):
+    def __init__(self, item: str, tried_concepts: list[str], fiscal_year: Optional[int] = None, detail: str = ""):
+        self.item, self.tried_concepts, self.fiscal_year = item, tried_concepts, fiscal_year
+        fy = f" for FY{fiscal_year}" if fiscal_year else ""
+        super().__init__(
+            f"Required data missing: '{item}'{fy}. Tried XBRL concepts: {', '.join(tried_concepts) or '-'}. "
+            f"v1 stops instead of filling the gap. {detail}".strip()
+        )
+
+
+class NegativeEconomicsError(RdcfError):
+    """Average EBIT margin or base-year FCFF is not positive: reverse DCF on revenue growth has no meaningful solution."""
+
+
+class SolveError(RdcfError):
+    """Solver could not bracket a solution."""
+
+
+class SourceError(RdcfError):
+    """A data source could not be reached or returned unusable data."""
+
+
+# ---------- provenance ----------
+@dataclass
+class SourceRef:
+    source: str                      # "SEC XBRL", "Damodaran betas.xls", "FRED DGS10", "Yahoo Finance", "analyst override", "derived"
+    description: str                 # human-readable, e.g. "us-gaap:Revenues, 10-K FY2025"
+    url: str = ""
+    retrieved_at: str = ""           # ISO timestamp of download (or cache file time)
+    concept: str = ""                # XBRL concept / series / column name
+    form: str = ""                   # 10-K, 10-Q, ...
+    accession: str = ""
+    filed: str = ""                  # YYYY-MM-DD
+    period_end: str = ""             # YYYY-MM-DD
+    period_start: str = ""           # YYYY-MM-DD for duration facts
+    note: str = ""                   # e.g. "not reported -> 0", "restated; earlier value 123"
+
+
+@dataclass
+class DataPoint:
+    name: str                        # internal item name, e.g. "revenue"
+    value: float                     # $mm, mm shares, or decimal rate
+    unit: str                        # "$mm", "mm shares", "rate", "x"
+    source: SourceRef
+    fiscal_year: Optional[int] = None
+
+
+@dataclass
+class Conflict:
+    name: str
+    fiscal_year: Optional[int]
+    period_end: str
+    used: DataPoint
+    others: list[DataPoint]
+
+
+@dataclass
+class CompanyInfo:
+    ticker: str
+    cik: int
+    name: str
+    sic: str
+    sic_description: str
+    fiscal_year_end: str             # "MMDD" from submissions
+    exchanges: list[str] = field(default_factory=list)
+    source: Optional[SourceRef] = None
+
+
+@dataclass
+class Fundamentals:
+    company: CompanyInfo
+    fiscal_years: list[int]                              # ascending, the years with complete data
+    annual: dict[str, dict[int, DataPoint]]              # item -> fiscal year -> value. items: revenue, ebit, pretax, tax, da, capex, nwc, debt, interest
+    latest: dict[str, DataPoint]                         # latest balance sheet: debt, cash, st_investments, diluted_shares
+    components: dict[str, list[DataPoint]] = field(default_factory=dict)  # breakdown of sums, e.g. "debt_latest", "nwc_FY2025"
+    revenue_5y_ago: Optional[DataPoint] = None
+    conflicts: list[Conflict] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+
+
+@dataclass
+class MarketInputs:
+    valuation_date: date
+    price: DataPoint                 # $ per share
+    rf: DataPoint                    # decimal
+    erp: DataPoint                   # decimal
+    industry: str
+    unlevered_beta: DataPoint        # Damodaran cash-corrected unlevered beta
+    industry_firms: int
+
+
+@dataclass
+class Assumptions:
+    averaging_years: int
+    horizon: int                      # 5
+    base_year: int
+    base_revenue: DataPoint
+    ebit_margin: DataPoint
+    tax_rate: DataPoint
+    da_pct: DataPoint
+    capex_pct: DataPoint
+    nwc_pct: DataPoint
+    terminal_growth: DataPoint
+    hist_cagr_5y: Optional[float]
+    yearly_ratios: dict[str, dict[int, float]] = field(default_factory=dict)  # ratio name -> fy -> value (for Excel)
+    flags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class WaccResult:
+    market_cap: float                 # $mm
+    debt: float                       # $mm
+    cash: float                       # $mm (cash + ST investments)
+    levered_beta: float
+    cost_of_equity: float
+    kd_pretax: Optional[float]
+    kd_aftertax: Optional[float]
+    weight_equity: float
+    weight_debt: float
+    wacc: float
+    interest: Optional[DataPoint] = None
+    average_debt: Optional[float] = None
+    flags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class ForecastRow:
+    t: int
+    fiscal_year: int
+    revenue: float
+    ebit: float
+    nopat: float
+    da: float
+    capex: float
+    delta_nwc: float
+    fcff: float
+    discount_factor: float
+    pv_fcff: float
+
+
+@dataclass
+class SolveResult:
+    implied_growth: float
+    dcf_ev: float
+    market_ev: float
+    difference: float
+    sum_pv_fcff: float
+    terminal_value: float
+    pv_terminal_value: float
+    tv_share: float
+    forecast: list[ForecastRow]
+    wacc_g_grid: dict                 # {"wacc": [..], "g": [..], "values": [[implied or None]]}
+    horizon_grid: list[dict]          # [{"horizon": 5, "implied_growth": .., "tv_share": .., "final_revenue": ..}]
+    iterations: int
+    flags: list[str] = field(default_factory=list)
+
+
+@dataclass
+class RunResult:
+    run_id: str
+    created_at: str
+    tool_version: str
+    company: CompanyInfo
+    fundamentals: Fundamentals
+    market: MarketInputs
+    assumptions: Assumptions
+    wacc: WaccResult
+    solve: SolveResult
+    flags: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict:
+        return asdict(self)

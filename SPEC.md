@@ -1,0 +1,104 @@
+# Reverse DCF v1 — build spec (single source of truth for all components)
+
+Read `../AGENTS.md` first. Component IDs below are used everywhere: module docstrings, tests (`test_B2_*.py`), log entries, Excel Sources sheet.
+
+## Question
+What revenue CAGR over the next 5 years does today's share price imply?
+
+## Scope (v1)
+- US companies filing 10-K, reporting in USD. Non-financial: SIC 6000–6799 → `ScopeError`.
+- Out of scope (refuse with message): foreign filers (20-F/40-F only), financials, unknown ticker, companies with negative average EBIT or negative base-year FCFF (`NegativeEconomicsError`), terminal g ≥ WACC.
+- Never outputs: target price, over/undervalued verdict, buy/sell, thesis.
+
+## Data rules (decided by the user — do not change)
+- **Missing required line → stop** with `MissingDataError(item, tried_concepts, fiscal_year)`. No zero-fill, no manual entry, no other sources (LLM fallback is v2).
+  - Exception — **sums of components**: debt = LongTermDebtNoncurrent + LongTermDebtCurrent + CommercialPaper + ShortTermBorrowings (+ fallbacks, see B2). If at least one debt component is reported for that date, missing components = 0 and are listed as "not reported → 0" in Sources. If none is reported → stop. Short-term investments are optional (missing = 0, noted).
+- **Conflicting values** (same concept, same period, different values in different filings — restatements): use the value from the most recently *filed* filing; keep all values in `Fundamentals.conflicts` and show both in Excel Sources.
+- Every number carries a `SourceRef` (source, concept/series, form, accession, filed, period end, url, retrieved_at).
+
+## Inputs
+| ID | Input | Source | Default | Adjustable |
+|---|---|---|---|---|
+| I1 | Ticker | analyst | — | yes |
+| I2 | Valuation date | analyst | today | yes |
+| I3 | Share price | T4 Yahoo close on/just before I2 | — | analyst override |
+| I4 | Averaging window | analyst | 3 years (3 or 5) | yes |
+| I5 | Terminal growth | analyst | 2.5% | yes; check g < WACC, warn if g > Rf |
+| I6 | Industry (Damodaran) | T2 lookup | from indname | analyst confirms/changes (H1) |
+| I7 | Fundamentals | T1 SEC XBRL | — | no |
+| I8 | Rf, ERP, unlevered beta | T3 FRED DGS10, T2 Damodaran | — | analyst override (marked "analyst override") |
+
+## Components
+| ID | Module | Level | Purpose |
+|---|---|---|---|
+| T0 | `rdcf/sources/cache.py` | 1 Code | HTTP GET with on-disk cache (`.cache/`), TTL, force refresh, returns bytes + retrieved_at + url |
+| T1 | `rdcf/sources/sec.py` | 1 Code | ticker→CIK map, companyfacts JSON, submissions JSON. User-Agent from config. ≤ 10 req/s |
+| T2 | `rdcf/sources/damodaran.py` | 1 Code | industry lookup by ticker, unlevered beta (cash-corrected) by industry, ERP for month |
+| T3 | `rdcf/sources/fred.py` | 1 Code | DGS10 value on/just before a date |
+| T4 | `rdcf/sources/yahoo.py` | 1 Code | daily close on/just before a date |
+| B1 | `rdcf/blocks/validate.py` | 1 Code | resolve ticker → `CompanyInfo`; scope checks |
+| B2 | `rdcf/blocks/fundamentals.py` | 1 Code | extract annual series + latest balance sheet from companyfacts → `Fundamentals` |
+| B3 | `rdcf/blocks/assumptions.py` | 1 Code | averages and checks → `Assumptions` |
+| B4 | `rdcf/blocks/wacc.py` | 1 Code | CAPM WACC → `WaccResult` |
+| B5 | `rdcf/blocks/solver.py` | 1 Code | DCF, bisection solve for g, sensitivity grids → `SolveResult` |
+| B6 | `rdcf/blocks/excel.py` | 1 Code | Excel workbook with live formulas |
+| B7 | `rdcf/blocks/runlog.py` | 1 Code | JSON run log in `runs/` |
+| H1 | Streamlit app | Human | analyst reviews company, industry, data, inputs before solving; can change I2–I6, I8 |
+| — | `rdcf/pipeline.py`, `app.py` | 1 Code | orchestration, UI |
+
+System level: **1 Code**. No LLM in v1 (deterministic math and structured data; every step has one right answer).
+
+## B2 extraction rules (companyfacts)
+- Annual flow items: facts with `form` in {10-K, 10-K/A}, duration 350–380 days (`end − start`), keyed by **period end date** (not the `fy` field, which is the filing's fiscal year). Fiscal year label = year of period end (fiscal years ending in Jan–Mar can be labelled by the end year; keep the end date in the SourceRef).
+- Balance-sheet (instant) items at each fiscal year end: facts with no `start`, `end` == FY end date.
+- Latest balance sheet (for debt, cash, ST investments at valuation): instant facts from the most recently filed 10-K or 10-Q.
+- Shares: `WeightedAverageNumberOfDilutedSharesOutstanding`, duration fact from the most recently filed 10-K or 10-Q (quarterly value if latest is 10-Q). Missing → stop.
+- Concept fallback chains (try in order, first concept that has the needed period wins; record which):
+  - revenue: Revenues, RevenueFromContractWithCustomerExcludingAssessedTax, SalesRevenueNet, RevenueFromContractWithCustomerIncludingAssessedTax
+  - ebit: OperatingIncomeLoss
+  - pretax: IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest, IncomeLossFromContinuingOperationsBeforeIncomeTaxesMinorityInterestAndIncomeLossFromEquityMethodInvestments
+  - tax: IncomeTaxExpenseBenefit
+  - da: DepreciationDepletionAndAmortization, DepreciationAmortizationAndAccretionNet, DepreciationAndAmortization, DepreciationAmortizationAndOther, Depreciation (+ research more if a test company fails)
+  - capex: PaymentsToAcquirePropertyPlantAndEquipment, PaymentsToAcquireProductiveAssets
+  - current_assets: AssetsCurrent; current_liabilities: LiabilitiesCurrent
+  - cash: CashAndCashEquivalentsAtCarryingValue, CashCashEquivalentsRestrictedCashAndRestrictedCashEquivalents
+  - st_investments (optional): ShortTermInvestments, MarketableSecuritiesCurrent, AvailableForSaleSecuritiesDebtSecuritiesCurrent
+  - debt components: LongTermDebtNoncurrent (or LongTermDebt as total if Noncurrent absent — then do not add LongTermDebtCurrent), LongTermDebtCurrent, DebtCurrent, CommercialPaper, ShortTermBorrowings, LongTermDebtAndCapitalLeaseObligations… (B2 owner: research tags on the 5 test companies and document the final chain in the module docstring; never double count)
+  - interest: InterestExpense, InterestExpenseNonoperating, InterestExpenseDebt (NOT InterestPaidNet — that is cash paid; if only that exists → stop)
+- NWC (each FY end) = (current_assets − cash − st_investments) − (current_liabilities − current debt components [LongTermDebtCurrent/DebtCurrent, CommercialPaper, ShortTermBorrowings]).
+- Need N+1 fiscal years of revenue (N = averaging window) plus revenue 5 years before base year (for historical CAGR; if missing → historical CAGR shown as "n/a", not a stop — it is comparison only).
+
+## B3 assumptions (averages over the last N fiscal years, N = 3 default)
+- ebit_margin = mean(EBIT_y / Revenue_y)
+- tax_rate = mean(tax_y / pretax_y); if result < 0 or > 0.35 → use 0.25, flag "tax rate out of range, 25% used".
+- da_pct = mean(DA_y / Rev_y); capex_pct = mean(Capex_y / Rev_y); nwc_pct = mean(NWC_y / Rev_y)
+- base revenue = Revenue of the latest fiscal year.
+- Refuse (`NegativeEconomicsError`) if ebit_margin ≤ 0 or base-year FCFF (formula below at g = 0) ≤ 0.
+- hist_cagr_5y = (Rev_base / Rev_base−5)^(1/5) − 1, or None.
+- Any analyst override replaces the computed value and is recorded with origin "analyst override".
+
+## B4 WACC
+- Market cap E = price × diluted shares. Debt D = latest balance-sheet debt (sum rule above). Cash = cash + st_investments (latest).
+- Levered beta = βu × (1 + (1 − tax_rate) × D/E), βu = Damodaran "Unlevered beta corrected for cash" for the confirmed industry.
+- Ke = Rf + β × ERP. Kd pre-tax = interest (latest FY) / average(debt at latest FY end, debt at prior FY end). Kd after-tax = Kd × (1 − tax_rate).
+  - If D = 0 → Kd not needed, wd = 0. If D > 0 and interest missing → stop (MissingDataError, user decision).
+  - Flag if Kd pre-tax < Rf − 1pp or > Rf + 6pp ("check cost of debt").
+- WACC = Ke × E/(D+E) + Kd_after × D/(D+E).
+- Flag if beta industry has < 10 firms.
+
+## B5 model (Excel B6 must reproduce exactly with live formulas)
+For t = 1..H (H = 5):
+- Rev_t = Rev_{t−1} × (1 + g), Rev_0 = base revenue
+- EBIT_t = Rev_t × ebit_margin; NOPAT_t = EBIT_t × (1 − tax_rate)
+- DA_t = Rev_t × da_pct; Capex_t = Rev_t × capex_pct; ΔNWC_t = (Rev_t − Rev_{t−1}) × nwc_pct
+- FCFF_t = NOPAT_t + DA_t − Capex_t − ΔNWC_t
+- DF_t = 1 / (1 + WACC)^t (end-of-year)
+- TV = FCFF_H × (1 + g_T) / (WACC − g_T); PV_TV = TV × DF_H
+- DCF EV = Σ FCFF_t × DF_t + PV_TV
+- Market EV = E + D − Cash
+- Solve g such that DCF EV = Market EV: bisection on [−0.5, 1.0], tolerance |diff| < 0.01 ($mm) or 200 iterations; if no sign change → `SolveError` with message.
+- Outputs: implied g, forecast table, TV share = PV_TV / DCF EV (flag if > 75%), hist CAGR, gap.
+- Grids: implied g for WACC ∈ {base −2pp … +2pp, step 1pp} × g_T ∈ {1.5, 2.0, 2.5, 3.0, 3.5%} (cells where g_T ≥ WACC → None); implied g for H ∈ {5, 7, 10, 15} with TV share and final-year revenue.
+
+## Units
+$mm for money (convert XBRL USD by /1e6), shares in mm, rates as decimals.
