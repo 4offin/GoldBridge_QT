@@ -6,7 +6,7 @@ ROOT = Path(__file__).resolve().parent.parent
 TOOL_VERSION = "0.1.0"
 
 SEC_USER_AGENT = os.environ.get("RDCF_SEC_USER_AGENT", "GoldBridge GB-Quant dmytriy.shapiro@goldbridge.lu")
-YAHOO_USER_AGENT = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+YAHOO_USER_AGENT = "Mozilla/5.0"  # user decision 2026-12-09: the long browser string gets HTTP 429
 
 CACHE_DIR = Path(os.environ.get("RDCF_CACHE_DIR", ROOT / ".cache"))
 OUTPUT_DIR = Path(os.environ.get("RDCF_OUTPUT_DIR", ROOT / "outputs"))

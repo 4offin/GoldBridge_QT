@@ -93,7 +93,9 @@ For t = 1..H (H = 5):
 - DA_t = Rev_t × da_pct; Capex_t = Rev_t × capex_pct; ΔNWC_t = (Rev_t − Rev_{t−1}) × nwc_pct
 - FCFF_t = NOPAT_t + DA_t − Capex_t − ΔNWC_t
 - DF_t = 1 / (1 + WACC)^t (end-of-year)
-- TV = FCFF_H × (1 + g_T) / (WACC − g_T); PV_TV = TV × DF_H
+- Terminal (Damodaran, user decision 2026-12-09): NOPAT_{H+1} = NOPAT_H × (1 + g_T); reinvestment rate = g_T / ROIC_T,
+  ROIC_T = Assumptions.terminal_roic or WACC if None; TV = NOPAT_{H+1} × (1 − g_T / ROIC_T) / (WACC − g_T); PV_TV = TV × DF_H.
+  Require ROIC_T > g_T (else SolveError).
 - DCF EV = Σ FCFF_t × DF_t + PV_TV
 - Market EV = E + D − Cash
 - Solve g such that DCF EV = Market EV: bisection on [−0.5, 1.0], tolerance |diff| < 0.01 ($mm) or 200 iterations; if no sign change → `SolveError` with message.

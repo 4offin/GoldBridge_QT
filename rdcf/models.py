@@ -124,6 +124,9 @@ class Assumptions:
     hist_cagr_5y: Optional[float]
     yearly_ratios: dict[str, dict[int, float]] = field(default_factory=dict)  # ratio name -> fy -> value (for Excel)
     flags: list[str] = field(default_factory=list)
+    # Return on new invested capital in the terminal period (Damodaran: terminal reinvestment rate = g_T / ROIC).
+    # None = use WACC (growth after year H creates no value; conservative default).
+    terminal_roic: Optional[DataPoint] = None
 
 
 @dataclass
