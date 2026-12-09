@@ -55,6 +55,12 @@ class Choices:
     terminal_growth: float = config.DEFAULT_TERMINAL_GROWTH
     cap_years: int = 0                         # years the company keeps its historical ROIC (McKinsey CV); 0 = none
     ratio_overrides: dict[str, float] = field(default_factory=dict)
+    growth_metric: str = "revenue"             # revenue | ebit | fcf | oe
+    profit_metric: str = "ebit_margin"         # ebit_margin | fcf_margin | oe_margin
+    target_margin: Optional[float] = None      # None = current margin of the profit metric
+    horizon: int = config.DEFAULT_HORIZON      # 5 or 10
+    fade: bool = True
+    high_growth_years: int = config.HIGH_GROWTH_YEARS
 
 
 def refresh_cache() -> None:
@@ -154,9 +160,12 @@ def run(prep: Prepared, choices: Choices, output_dir: Path = config.OUTPUT_DIR,
 
     a = B3.build(fund, averaging_years=prep.averaging_years, terminal_growth=choices.terminal_growth,
                  overrides=choices.ratio_overrides or None,
-                 cap_years=choices.cap_years)                               # B3
+                 cap_years=choices.cap_years, growth_metric=choices.growth_metric,
+                 profit_metric=choices.profit_metric, target_margin=choices.target_margin,
+                 horizon=choices.horizon, high_growth_years=choices.high_growth_years,
+                 fade=choices.fade)                                         # B3
     w = B4.compute(fund, market, a.tax_rate.value)                         # B4
-    s = B5.solve(a, w)                                                     # B5
+    s = B5.solve(a, w, shares=fund.latest["diluted_shares"].value)        # B5
 
     flags: list[str] = []
     if choices.terminal_growth > rf.value:
@@ -168,7 +177,7 @@ def run(prep: Prepared, choices: Choices, output_dir: Path = config.OUTPUT_DIR,
         flags.append("Share price entered by analyst.")
     if not prep.company.sic:
         flags.append("SEC reports no SIC code: confirm the company is not a financial (financials are out of scope).")
-    flags += prep.problems
+    flags += prep.problems   # kept for the Excel/run log; the UI shows them once at load time
 
     now = datetime.now(timezone.utc)
     run_id = f"{now:%Y%m%dT%H%M%SZ}_{prep.company.ticker}_{uuid.uuid4().hex[:6]}"

@@ -68,8 +68,12 @@ def test_C1_msft(offline):
     growth = [revs[i + 1] / revs[i] - 1 for i in range(10)]
     assert growth[:3] == pytest.approx([s.implied_growth] * 3, rel=1e-9)
     assert growth[9] == pytest.approx(a.terminal_growth.value, rel=1e-9)
-    assert [h["horizon"] for h in s.horizon_grid] == [5, 7, 10, 15]
-    assert s.horizon_grid[2]["implied_growth"] == pytest.approx(s.implied_growth)
+    # horizon grid replaced by the growth x target-margin grid (user decision)
+    gm = s.growth_margin_grid
+    assert gm["values"] and s.value_per_share == pytest.approx(r.market.price.value, rel=1e-3)
+    i, j = gm["growth"].index(min(gm["growth"], key=lambda x: abs(x - s.implied_growth))), \
+        gm["margin"].index(min(gm["margin"], key=lambda x: abs(x - gm["current_margin"])))
+    assert gm["values"][i][j] == pytest.approx(r.market.price.value, rel=0.005)
     assert xlsx.exists() and log.exists()
     wb = openpyxl.load_workbook(xlsx)
     assert {"Reverse DCF", "Sensitivity", "Sources", "Run log"} <= set(wb.sheetnames)

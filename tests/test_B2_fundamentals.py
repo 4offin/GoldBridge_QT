@@ -456,3 +456,44 @@ def test_synthetic_sti_missing_annual_zero_point():
     r = b2.extract(f, _co())
     sti = r.annual["st_investments"][2024]
     assert sti.value == 0 and sti.source.note == b2.NOT_REPORTED
+
+
+# ---------------------------------------------------------------- net income (optional; owner-earnings mode)
+@pytest.mark.parametrize("ticker", sorted(EXPECTED_OK))
+def test_real_company_net_income(ticker):
+    f = _facts(ticker)
+    r = b2.extract(f, _company(ticker, f["cik"]), 3, URL, RET)
+    assert set(r.annual["net_income"]) == set(r.fiscal_years)
+    for y, dp in r.annual["net_income"].items():
+        s = dp.source
+        assert s.concept == "us-gaap:NetIncomeLoss" and s.form in ("10-K", "10-K/A") and s.period_start
+        assert dp.unit == "$mm" and dp.fiscal_year == y
+    assert not any("net income FY" in n for n in r.notes)
+    if ticker == "KO":
+        assert r.annual["net_income"][2025].value == pytest.approx(13107.0)
+
+
+def test_synthetic_net_income_missing_is_a_note_not_a_stop():
+    r = b2.extract(_synthetic(), _co(), 3, URL, RET)          # synthetic has no net income concept
+    assert "net_income" not in r.annual
+    for y in r.fiscal_years:
+        assert f"net income FY{y} not reported (owner-earnings mode will be n/a)" in r.notes
+
+
+def test_synthetic_net_income_chain_and_annual_duration_only():
+    f = _synthetic()
+    g = f["facts"]["us-gaap"]
+    g["NetIncomeLoss"] = {"units": {"USD": [
+        _fact(150e6, "2024-12-31", "2024-01-01", filed="2025-02-15", accn="0000000001-28-000001"),
+        _fact(40e6, "2024-12-31", "2024-10-01", filed="2025-02-15", accn="0000000001-28-000001"),  # quarter: ignored
+        _fact(140e6, "2023-12-31", "2023-01-01", filed="2024-02-15", accn="0000000001-27-000001")]}}
+    g["ProfitLoss"] = {"units": {"USD": [
+        _fact(155e6, "2024-12-31", "2024-01-01", filed="2025-02-15", accn="0000000001-28-000001"),
+        _fact(120e6, "2022-12-31", "2022-01-01", filed="2023-02-15", accn="0000000001-26-000001")]}}
+    r = b2.extract(f, _co())
+    ni = r.annual["net_income"]
+    assert set(ni) == {2022, 2023, 2024}
+    assert ni[2024].value == pytest.approx(150.0) and ni[2024].source.concept == "us-gaap:NetIncomeLoss"
+    assert ni[2022].value == pytest.approx(120.0) and ni[2022].source.concept == "us-gaap:ProfitLoss"
+    assert any("net income FY2021 not reported" in n for n in r.notes)
+    assert not any("net income FY2024" in n for n in r.notes)

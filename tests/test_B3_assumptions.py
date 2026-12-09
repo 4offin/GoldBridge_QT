@@ -6,6 +6,10 @@ Missing / failure cases: tax clamp, negative economics, missing line, hist CAGR 
 Historical ROIC (hand-computed): IC = equity + debt − cash − ST inv.; equity FY2022..FY2025 = 60000, 64000,
 68000, 72000; debt 15000 = cash 15000, no ST investments → IC = equity. ROIC_y = EBIT_y (1 − t) / avg IC.
 Missing equity → None + flag; cap_years > 0 with ROIC n/a → forced to 0 + flag; cap_years outside 0–20 → error.
+Metric modes (SPEC "Metric modes, target margin and growth path settings"): net income = EBIT × 0.75, so the
+owner-earnings margin = 0.75 × EBIT margin; FCFF margin hand-computed from EBIT (1 − t) + D&A − capex − ΔNWC;
+base metric per growth metric; historical growth of G over the window; target margin default / analyst; choice
+validation; H ∈ {5, 10}, M, fade; CAP forced 0 outside the EBIT mode; negative-economics and missing-net-income stops.
 Also provides make_fund() used by the B4/B5 tests.
 """
 from datetime import date
@@ -32,6 +36,7 @@ BASE = {
     "interest": {2022: 600, 2023: 600, 2024: 600, 2025: 600},
     "equity":  {2022: 60000, 2023: 64000, 2024: 68000, 2025: 72000},
     "cash":    {2022: 15000, 2023: 15000, 2024: 15000, 2025: 15000},
+    "net_income": {2022: 6750, 2023: 7747.5, 2024: 8692.5, 2025: 9562.5},   # = EBIT × 0.75
 }
 LATEST = {"debt": 15000, "cash": 15000, "st_investments": 0, "diluted_shares": 1000}
 
@@ -205,3 +210,172 @@ def test_cap_forced_to_zero_when_roic_not_positive():
     assert a.historical_roic is not None and a.historical_roic.value < 0      # shown, but not used
     assert a.cap_years == 0
     assert any(f.startswith("Competitive advantage period set to 0 years (requested 5): historical ROIC -") for f in a.flags)
+
+
+# ---------------------------------------------------------------- metric modes (SPEC "Metric modes ...")
+W = [2023, 2024, 2025]
+REV = BASE["revenue"]
+
+
+def _fcff(fy, t=T):
+    b = BASE
+    return b["ebit"][fy] * (1 - t) + b["da"][fy] - b["capex"][fy] - (b["nwc"][fy] - b["nwc"][fy - 1])
+
+
+FCF_M = _mean([_fcff(y) / REV[y] for y in W])                       # ≈ 17.983%
+EBIT_M = _mean([BASE["ebit"][y] / REV[y] for y in W])
+
+
+def test_current_margins_hand_computed():
+    a = assumptions.build(make_fund())
+    assert _fcff(2025) == pytest.approx(12750 * (1 - T) + 2000 - 3000 - 450)
+    assert a.fcf_margin.value == pytest.approx(FCF_M, rel=1e-12) and a.fcf_margin.value == pytest.approx(0.17983, abs=5e-6)
+    assert a.oe_margin.value == pytest.approx(0.75 * EBIT_M, rel=1e-12)
+    assert a.fcf_margin.source.source == "derived" and "FCFF / Revenue" in a.fcf_margin.source.description
+    assert "net income" in a.oe_margin.source.description.lower()
+    assert "maintenance capex assumed = D&A" in a.oe_margin.source.description
+    assert set(a.yearly_ratios["fcf_margin"]) == set(W) and set(a.yearly_ratios["oe_margin"]) == set(W)
+    # defaults: revenue × EBIT margin, target = current, H 10, M 3
+    assert (a.growth_metric, a.profit_metric, a.horizon, a.high_growth_years) == ("revenue", "ebit_margin", 10, 3)
+    assert a.target_margin.value == a.ebit_margin.value
+    assert a.target_margin.source.source == "derived" and a.target_margin.source.note == "default = current"
+    assert a.base_metric is a.base_revenue
+    assert a.hist_growth_metric == a.hist_cagr_5y and a.hist_growth_years == 5
+    assert a.flags == []
+
+
+def test_fcf_margin_uses_tax_used():
+    a = assumptions.build(make_fund(), overrides={"tax_rate": 0.21})
+    assert a.fcf_margin.value == pytest.approx(_mean([_fcff(y, 0.21) / REV[y] for y in W]), rel=1e-12)
+
+
+@pytest.mark.parametrize("g,base,hist", [
+    ("ebit", 12750, (12750 / 10330) ** 0.5 - 1),
+    ("fcf", None, None),
+    ("oe", 9562.5, (9562.5 / 7747.5) ** 0.5 - 1),
+])
+def test_base_metric_and_window_growth(g, base, hist):
+    a = assumptions.build(make_fund(), growth_metric=g)
+    if g == "fcf":
+        base, hist = _fcff(2025), (_fcff(2025) / _fcff(2023)) ** 0.5 - 1
+        assert a.base_metric.source.source == "derived" and "FCFF FY2025" in a.base_metric.source.description
+    assert a.base_metric.value == pytest.approx(base, rel=1e-12)
+    assert a.hist_growth_metric == pytest.approx(hist, rel=1e-12) and a.hist_growth_years == 2
+    assert a.hist_cagr_5y == pytest.approx((50000 / 30000) ** 0.2 - 1)      # still shown
+
+
+def test_window_growth_none_when_end_not_positive():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual["net_income"][2023] = -10                                       # first window year ≤ 0
+    a = assumptions.build(make_fund(annual), growth_metric="oe")
+    assert a.hist_growth_metric is None and a.hist_growth_years is None
+    assert any(f.startswith("historical owner earnings (net income) growth n/a") for f in a.flags)
+
+
+def test_target_margin_analyst():
+    a = assumptions.build(make_fund(), target_margin=0.30)
+    assert a.target_margin.value == 0.30 and a.target_margin.source.source == "analyst assumption"
+    assert any("target EBIT margin set by analyst: 30.00%" in f for f in a.flags)
+    b = assumptions.build(make_fund(), profit_metric="fcf_margin", target_margin=0.15)
+    assert b.target_margin.value == 0.15 and b.profit_metric == "fcf_margin"
+    c = assumptions.build(make_fund(), profit_metric="oe_margin")
+    assert c.target_margin.value == c.oe_margin.value
+
+
+def test_margin_overrides():
+    a = assumptions.build(make_fund(), profit_metric="fcf_margin", overrides={"fcf_margin": 0.20, "oe_margin": 0.1})
+    assert a.fcf_margin.value == 0.20 and a.fcf_margin.source.source == "analyst override"
+    assert a.oe_margin.value == 0.1 and a.target_margin.value == 0.20     # default target = current after override
+
+
+@pytest.mark.parametrize("kw,msg", [
+    (dict(growth_metric="sales"), "Unknown growth metric"),
+    (dict(profit_metric="gross_margin"), "Unknown profit metric"),
+    (dict(horizon=7), "horizon"),
+    (dict(horizon=True), "horizon"),
+    (dict(high_growth_years=0), "High-growth years"),
+    (dict(high_growth_years=11), "High-growth years"),
+    (dict(horizon=5, high_growth_years=6), "High-growth years"),
+    (dict(high_growth_years=2.5), "High-growth years"),
+    (dict(fade="no"), "Fade"),
+    (dict(target_margin=0.0), "must be above 0"),
+    (dict(target_margin=-0.05, profit_metric="oe_margin"), "must be above 0"),
+    (dict(target_margin=1.5, profit_metric="fcf_margin"), "between -100% and 100%"),
+    (dict(target_margin="x"), "must be a number"),
+])
+def test_invalid_choices(kw, msg):
+    with pytest.raises(RdcfError, match=msg):
+        assumptions.build(make_fund(), **kw)
+
+
+def test_growth_path_settings():
+    a = assumptions.build(make_fund(), horizon=5)
+    assert (a.horizon, a.high_growth_years) == (5, 3)
+    a = assumptions.build(make_fund(), fade=False)
+    assert (a.horizon, a.high_growth_years) == (10, 10)                    # fade off -> M = H
+    a = assumptions.build(make_fund(), horizon=5, fade=False, high_growth_years=99)   # M ignored when fade off
+    assert (a.horizon, a.high_growth_years) == (5, 5)
+    a = assumptions.build(make_fund(), high_growth_years=10)
+    assert a.high_growth_years == 10
+
+
+def test_cap_forced_zero_outside_ebit_mode():
+    for p in ("fcf_margin", "oe_margin"):
+        a = assumptions.build(make_fund(), profit_metric=p, cap_years=10)
+        assert a.cap_years == 0
+        assert any(f.startswith("Competitive advantage period set to 0 years (requested 10): it applies only to "
+                                "the EBIT-margin mode") for f in a.flags)
+    assert assumptions.build(make_fund(), growth_metric="fcf", cap_years=10).cap_years == 10   # P = EBIT margin
+
+
+@pytest.mark.parametrize("kw", [dict(profit_metric="oe_margin"), dict(growth_metric="oe"),
+                                dict(growth_metric="oe", profit_metric="fcf_margin")])
+def test_missing_net_income_stops_in_oe_mode(kw):
+    annual = {k: dict(v) for k, v in BASE.items()}
+    del annual["net_income"][2024]
+    with pytest.raises(MissingDataError, match="net income") as ei:
+        assumptions.build(make_fund(annual), **kw)
+    assert ei.value.item == "net income" and ei.value.fiscal_year == 2024
+    assert "us-gaap:NetIncomeLoss" in ei.value.tried_concepts
+
+
+def test_missing_net_income_not_needed_is_not_a_stop():
+    annual = {k: dict(v) for k, v in BASE.items() if k != "net_income"}
+    a = assumptions.build(make_fund(annual), profit_metric="fcf_margin", growth_metric="ebit")
+    assert a.oe_margin is None and "oe_margin" not in a.yearly_ratios
+    assert not any("net income" in f for f in a.flags)
+
+
+@pytest.mark.parametrize("item,fy,value,g", [("net_income", 2025, -100, "oe"), ("ebit", 2025, -50, "ebit")])
+def test_base_metric_not_positive_refused(item, fy, value, g):
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual[item][fy] = value
+    if item == "ebit":
+        annual["ebit"].update({2023: 30000, 2024: 30000})          # keep the mean EBIT margin positive
+    with pytest.raises(NegativeEconomicsError, match="growth in % is undefined — choose Revenue as the growth metric"):
+        assumptions.build(make_fund(annual), growth_metric=g, profit_metric="fcf_margin")
+
+
+def test_base_fcff_not_positive_refused_for_fcf_growth():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual["nwc"][2025] = 20000                                        # ΔNWC 15450 -> FCFF FY2025 < 0
+    with pytest.raises(NegativeEconomicsError, match="base FCFF ≤ 0"):
+        assumptions.build(make_fund(annual), growth_metric="fcf")
+
+
+def test_fcf_and_oe_mode_negative_checks():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual["capex"].update({2023: 15000, 2024: 16000, 2025: 18000})   # FCFF margin < 0
+    with pytest.raises(NegativeEconomicsError, match="both not positive"):
+        assumptions.build(make_fund(annual), profit_metric="fcf_margin")
+    a = assumptions.build(make_fund(annual), profit_metric="fcf_margin", target_margin=0.10)   # positive target ok
+    assert a.fcf_margin.value < 0 and a.target_margin.value == 0.10
+    # growth of FCFF needs a positive FCFF margin along the path (revenue = FCFF / margin)
+    with pytest.raises(NegativeEconomicsError):
+        assumptions.build(make_fund(annual), profit_metric="fcf_margin", target_margin=0.10, growth_metric="fcf")
+    # EBIT mode keeps the previous checks and ignores the FCFF margin
+    annual2 = {k: dict(v) for k, v in BASE.items()}
+    annual2["net_income"].update({2023: -9000, 2024: -9000, 2025: -9000})
+    with pytest.raises(NegativeEconomicsError, match="both not positive"):
+        assumptions.build(make_fund(annual2), profit_metric="oe_margin")
+    assert assumptions.build(make_fund(annual2)).oe_margin.value < 0     # computed, not used: no stop

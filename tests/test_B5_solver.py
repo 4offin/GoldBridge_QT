@@ -12,7 +12,7 @@ Golden outputs, CAP 0 (TV = NOPAT_{H+1}/WACC, identical to the former default RO
 Historical ROIC of the prototype fundamentals (B3): 14.391%.
 CAP 10 (ROIC 14.391%): implied g 10.840%, TV share 56.19%, sum PV 92004 $mm, CAP term 22549 $mm.
 CAP 10 with ROIC 30%: implied g 10.056%; CAP 10 with ROIC 5% (< WACC): implied g 14.061%.
-Horizon grid (M = 3, fade to g_T by year H): H 5 → 19.328%, H 7 → 15.234%, H 10 → 11.867%, H 15 → 9.073%.
+Horizon path (M = 3, fade to g_T by year H; former horizon grid): H 5 → 19.328%, H 7 → 15.234%, H 10 → 11.867%, H 15 → 9.073%.
 Bracket: g = 1.0 gives DCF EV ≈ 6.57m $mm (31× the market EV); [−0.5, 1.0] kept.
 Implied years at the historical CAGR 10.76% (CAP 0; constant growth for n years, no fade): 7.31 years
 (EV(7) = 206004, EV(8) = 218894, market 210000).
@@ -118,34 +118,23 @@ def test_grid_none_when_terminal_ge_wacc():
     assert row0[1] is None and row0[2] is None       # g_T 2.0%, 2.5% >= 2.0%
 
 
-def test_horizon_grid_decreasing(run):
+def test_horizon_grid_replaced_by_growth_margin_grid(run):
     _, _, s = run
-    hg = s.horizon_grid
-    assert [h["horizon"] for h in hg] == [5, 7, 10, 15]
-    gs = [h["implied_growth"] for h in hg]
-    assert all(x is not None for x in gs)
-    assert gs == sorted(gs, reverse=True)
-    assert gs == pytest.approx([0.19328, 0.15234, 0.11867, 0.09073], abs=5e-5)
-    assert hg[2]["implied_growth"] == pytest.approx(s.implied_growth)          # H = 10 = base case
-    assert hg[2]["final_revenue"] == pytest.approx(s.forecast[-1].revenue)
-    assert hg[2]["tv_share"] == pytest.approx(s.tv_share)
+    assert s.horizon_grid == []                      # field kept, grid replaced (SPEC "Metric modes")
 
 
-def test_horizon_grid_semantics(run):
-    """Each H cell: M = 3 years at its own g, then linear fade to g_T by year H; DCF EV = market EV."""
-    _, _, s = run
-    for cell in s.horizon_grid:
-        h, gh = cell["horizon"], cell["implied_growth"]
-        kw = dict(GOLDEN, horizon=h)
-        r = solver.dcf_ev(gh, **kw)
-        assert len(r["rows"]) == h
-        assert r["ev"] == pytest.approx(MARKET_EV, abs=0.01)
-        assert cell["final_revenue"] == pytest.approx(r["rows"][-1].revenue)
-        assert cell["tv_share"] == pytest.approx(r["pv_tv"] / r["ev"])
-        revs = [GOLDEN["base_revenue"]] + [x.revenue for x in r["rows"]]
-        growth = [revs[i + 1] / revs[i] - 1 for i in range(h)]
-        assert growth[:3] == pytest.approx([gh] * 3, rel=1e-12)
-        assert growth[-1] == pytest.approx(GOLDEN["terminal_growth"], rel=1e-9)   # fade ends at g_T in year H
+@pytest.mark.parametrize("h,expected", [(5, 0.19328), (7, 0.15234), (10, 0.11867), (15, 0.09073)])
+def test_horizon_path_semantics(h, expected):
+    """M = 3 years at g, then linear fade to g_T by year H; DCF EV = market EV (former horizon-grid numbers)."""
+    kw = dict(GOLDEN, horizon=h)
+    gh, _ = solver.solve_growth(MARKET_EV, **kw)
+    assert gh == pytest.approx(expected, abs=5e-5)
+    r = solver.dcf_ev(gh, **kw)
+    assert len(r["rows"]) == h
+    revs = [GOLDEN["base_revenue"]] + [x.revenue for x in r["rows"]]
+    growth = [revs[i + 1] / revs[i] - 1 for i in range(h)]
+    assert growth[:3] == pytest.approx([gh] * 3, rel=1e-12)
+    assert growth[-1] == pytest.approx(GOLDEN["terminal_growth"], rel=1e-9)   # fade ends at g_T in year H
 
 
 # ---------------------------------------------------------------- growth path (SPEC B5: M = 3, H = 10)
@@ -252,7 +241,6 @@ def test_cap10_with_high_roic_raises_tv_and_lowers_implied_g(run):
     assert s10.terminal_value == pytest.approx(s10.nopat_terminal / w.wacc + s10.cap_value, rel=1e-12)
     # grids keep CAP 10 and the fixed historical ROIC; base cells = main solve
     assert s10.wacc_g_grid["values"][2][2] == pytest.approx(s10.implied_growth, abs=1e-6)
-    assert s10.horizon_grid[2]["implied_growth"] == pytest.approx(s10.implied_growth)
 
 
 def test_cap_with_roic_below_wacc_lowers_tv():
@@ -347,3 +335,275 @@ def test_implied_years_hist_na():
     w = b4.compute(fund, make_market(beta_u=BETA_U), a.tax_rate.value)
     s = solver.solve(a, w)
     assert s.implied_years_at_hist is None and s.implied_years_note == "historical growth n/a"
+
+
+# ---------------------------------------------------------------- metric modes (SPEC "Metric modes, target margin ...")
+# Prototype + net income = EBIT × 0.75 (tests/test_B3_assumptions.BASE). Shares 1000 mm, price $210, Ke 9.15%.
+# Implied g with defaults (target = current, H 10, M 3, fade on), see the B5 report:
+#   G \ P     ebit_margin  fcf_margin  oe_margin
+#   revenue   11.867%      9.716%      9.889%
+#   ebit      11.729%      9.585%      9.756%
+#   fcf       11.733%      9.588%      9.760%
+#   oe        11.729%      9.585%      9.756%
+GS = ("revenue", "ebit", "fcf", "oe")
+PS = ("ebit_margin", "fcf_margin", "oe_margin")
+SHARES, PRICE = 1000, 210.0
+KE = 0.09150
+IMPLIED = {
+    ("revenue", "ebit_margin"): 0.11867, ("revenue", "fcf_margin"): 0.09716, ("revenue", "oe_margin"): 0.09889,
+    ("ebit", "ebit_margin"): 0.11729, ("ebit", "fcf_margin"): 0.09585, ("ebit", "oe_margin"): 0.09756,
+    ("fcf", "ebit_margin"): 0.11733, ("fcf", "fcf_margin"): 0.09588, ("fcf", "oe_margin"): 0.09760,
+    ("oe", "ebit_margin"): 0.11729, ("oe", "fcf_margin"): 0.09585, ("oe", "oe_margin"): 0.09756,
+}
+
+
+def _mode(cap_years=0, **kw):
+    fund = make_fund()
+    a = b3.build(fund, cap_years=cap_years, **kw)
+    w = b4.compute(fund, make_market(beta_u=BETA_U), a.tax_rate.value)
+    return a, w, solver.solve(a, w, shares=SHARES)
+
+
+def _m0(a):
+    return solver.current_margin(a)
+
+
+@pytest.mark.parametrize("delta", [None, 0.02])
+@pytest.mark.parametrize("G", GS)
+@pytest.mark.parametrize("P", PS)
+def test_all_12_combinations(G, P, delta):
+    fund = make_fund()
+    a0 = b3.build(fund, growth_metric=G, profit_metric=P)
+    target = None if delta is None else _m0(a0) + delta
+    a, w, s = _mode(growth_metric=G, profit_metric=P, target_margin=target)
+    equity = P == "oe_margin"
+    # round trip: DCF value = market value (EV, or market cap in OE mode) within 0.01 $mm
+    market = w.market_cap if equity else w.market_cap + w.debt - w.cash
+    assert s.market_ev == pytest.approx(market) and abs(s.dcf_ev - market) < 0.01 and abs(s.difference) < 0.01
+    assert s.valuation_basis == ("equity" if equity else "EV")
+    assert s.discount_rate == pytest.approx(KE if equity else w.wacc)
+    assert s.value_per_share == pytest.approx(PRICE, abs=1e-4)
+    if delta is None:
+        assert s.implied_growth == pytest.approx(IMPLIED[(G, P)], abs=5e-5)
+    # growth of the G metric follows the growth path; margin path reaches the target at M and stays there
+    path = solver.growth_path(s.implied_growth, 0.025, 10, 3)
+    metric = [a.base_metric.value] + [r.metric for r in s.forecast]
+    assert [metric[i + 1] / metric[i] - 1 for i in range(10)] == pytest.approx(path, rel=1e-9)
+    assert [r.growth for r in s.forecast] == pytest.approx(path, rel=1e-12)
+    m0, ms = _m0(a), a.target_margin.value
+    assert [r.margin for r in s.forecast] == pytest.approx([m0 + (ms - m0) * min(t, 3) / 3 for t in range(1, 11)],
+                                                           rel=1e-12)
+    assert s.forecast[2].margin == pytest.approx(ms, rel=1e-12) and s.forecast[-1].margin == pytest.approx(ms, rel=1e-12)
+    # revenue consistent with the G metric
+    for r in s.forecast:
+        if G == "revenue":
+            assert r.metric == r.revenue
+        else:
+            own = {"ebit": "ebit_margin", "fcf": "fcf_margin", "oe": "oe_margin"}[G]
+            m_x = r.margin if own == P else getattr(a, own).value
+            assert r.revenue == pytest.approx(r.metric / m_x, rel=1e-12)
+        if P == "ebit_margin":
+            assert r.ebit == pytest.approx(r.revenue * r.margin, rel=1e-12)
+            assert r.fcff == pytest.approx(r.nopat + r.da - r.capex - r.delta_nwc, rel=1e-12)
+        else:
+            assert r.fcff == pytest.approx(r.revenue * r.margin, rel=1e-12) and r.ebit is None
+        assert r.pv_fcff == pytest.approx(r.fcff * r.discount_factor, rel=1e-12)
+    assert s.dcf_ev == pytest.approx(s.sum_pv_fcff + s.pv_terminal_value, rel=1e-12)
+    # grids exist and the base cell of the rate grid is the main solve
+    assert s.wacc_g_grid["values"][2][2] == pytest.approx(s.implied_growth, abs=1e-6)
+    assert s.wacc_g_grid["wacc"][2] == pytest.approx(s.discount_rate)
+    assert len(s.growth_margin_grid["values"]) == 7
+    assert (P == "oe_margin" or G == "oe") == any("owner earnings ≈ net income" in f for f in s.flags)
+
+
+def test_defaults_reproduce_golden_exactly():
+    a, w, s = _mode()
+    _, _, s_old = _mode(growth_metric="revenue", profit_metric="ebit_margin", target_margin=None, horizon=10,
+                        high_growth_years=3, fade=True)
+    assert s.implied_growth == pytest.approx(0.11867, abs=5e-5) and s.tv_share == pytest.approx(0.5453, abs=5e-4)
+    assert s.sum_pv_fcff == pytest.approx(95478, abs=1) and s.forecast[-1].revenue == pytest.approx(108638, abs=1)
+    assert s.implied_years_at_hist == pytest.approx(7.31, abs=0.01)
+    assert s.implied_growth == s_old.implied_growth
+    g, _ = solver.solve_growth(MARKET_EV, **GOLDEN)
+    assert s.implied_growth == g                                   # identical arithmetic to the old model
+    assert solver.dcf_ev(g, **GOLDEN) == solver.dcf_ev(g, **GOLDEN, growth_metric="revenue",
+                                                      profit_metric="ebit_margin", target_margin=GOLDEN["ebit_margin"])
+    assert s.valuation_basis == "EV" and s.discount_rate == w.wacc and s.value_per_share == pytest.approx(PRICE, abs=1e-5)
+
+
+def _hand_path(g, h=10, m=3, gt=0.025):
+    return [g if t <= m else g - (g - gt) * (t - m) / (h - m) for t in range(1, h + 1)]
+
+
+def test_hand_fcf_margin_revenue():
+    a, w, s = _mode(profit_metric="fcf_margin")
+    f, r = a.fcf_margin.value, w.wacc
+
+    def value(g):
+        rev, total = 50000.0, 0.0
+        for t, gt in enumerate(_hand_path(g), 1):
+            rev *= 1 + gt
+            total += rev * f / (1 + r) ** t
+        return total + rev * f * 1.025 / (r - 0.025) / (1 + r) ** 10
+
+    assert solver.dcf_ev(0.10, **solver.model_kwargs(a, w))["ev"] == pytest.approx(value(0.10), rel=1e-12)
+    assert value(s.implied_growth) == pytest.approx(210000, abs=0.01)
+    assert s.implied_growth == pytest.approx(0.09716, abs=5e-5)
+    assert s.nopat_terminal is None and s.cap_value == 0.0
+    assert s.terminal_value == pytest.approx(s.forecast[-1].fcff * 1.025 / (r - 0.025), rel=1e-12)
+
+
+def test_hand_oe_margin_oe_growth_equity_basis():
+    a, w, s = _mode(growth_metric="oe", profit_metric="oe_margin")
+    assert w.cost_of_equity == pytest.approx(KE)
+
+    def value(g):                                  # OE_t = NI_0 Π(1 + g_t) (margin constant -> OE = X)
+        x, total = 9562.5, 0.0
+        for t, gt in enumerate(_hand_path(g), 1):
+            x *= 1 + gt
+            total += x / (1 + KE) ** t
+        return total + x * 1.025 / (KE - 0.025) / (1 + KE) ** 10
+
+    assert solver.dcf_ev(0.08, **solver.model_kwargs(a, w))["ev"] == pytest.approx(value(0.08), rel=1e-12)
+    assert value(s.implied_growth) == pytest.approx(210000, abs=0.01)           # = market cap, not EV
+    assert s.implied_growth == pytest.approx(0.09756, abs=5e-5)
+    assert [r.fcff for r in s.forecast] == pytest.approx([r.metric for r in s.forecast], rel=1e-12)
+    assert s.value_per_share == pytest.approx(s.dcf_ev / SHARES)
+    # discount-rate grid is on Ke
+    assert s.wacc_g_grid["wacc"] == pytest.approx([KE - 0.02, KE - 0.01, KE, KE + 0.01, KE + 0.02])
+
+
+def test_hand_ebit_growth_ebit_margin_target():
+    a, w, s = _mode(growth_metric="ebit", target_margin=0.30)
+    m0, T_, r = a.ebit_margin.value, a.tax_rate.value, w.wacc
+    da, cx, nwc = a.da_pct.value, a.capex_pct.value, a.nwc_pct.value
+
+    def value(g):
+        x, prev, total = 12750.0, 12750.0 / m0, 0.0
+        for t, gt in enumerate(_hand_path(g), 1):
+            x *= 1 + gt
+            m = m0 + (0.30 - m0) * min(t, 3) / 3
+            rev = x / m                                     # EBIT_t = X_t
+            fcff = x * (1 - T_) + rev * da - rev * cx - (rev - prev) * nwc
+            total += fcff / (1 + r) ** t
+            prev = rev
+        return total + x * (1 - T_) * 1.025 / r / (1 + r) ** 10
+
+    assert solver.dcf_ev(0.07, **solver.model_kwargs(a, w))["ev"] == pytest.approx(value(0.07), rel=1e-12)
+    assert value(s.implied_growth) == pytest.approx(210000, abs=0.01)
+    assert [x.ebit for x in s.forecast] == pytest.approx([x.metric for x in s.forecast], rel=1e-12)
+    assert s.forecast[2].margin == pytest.approx(0.30) and s.forecast[0].margin == pytest.approx(m0 + (0.30 - m0) / 3)
+
+
+def test_target_margin_above_current_lowers_implied_growth():
+    _, _, base = _mode()
+    _, _, hi = _mode(target_margin=0.30)
+    _, _, lo = _mode(target_margin=0.20)
+    assert hi.implied_growth < base.implied_growth < lo.implied_growth
+    a, w, _ = _mode()
+    kw = solver.model_kwargs(a, w)
+    assert solver.dcf_ev(0.05, **dict(kw, target_margin=0.30))["ev"] > solver.dcf_ev(0.05, **kw)["ev"]
+
+
+def test_fade_off_and_h5():
+    a, _, s = _mode(fade=False)
+    assert a.high_growth_years == 10
+    assert [r.growth for r in s.forecast] == pytest.approx([s.implied_growth] * 10, rel=1e-12)
+    g_const, _ = solver.solve_growth(MARKET_EV, **dict(GOLDEN, horizon=10), high_growth_years=10)
+    assert s.implied_growth == pytest.approx(g_const, abs=1e-12) and s.implied_growth < 0.11867
+    a5, _, s5 = _mode(horizon=5)
+    assert len(s5.forecast) == 5 and [r.fiscal_year for r in s5.forecast] == list(range(2026, 2031))
+    assert s5.implied_growth == pytest.approx(0.19328, abs=5e-5)          # former horizon-grid H 5 cell
+    assert s5.forecast[-1].growth == pytest.approx(0.025)
+    _, _, s5c = _mode(horizon=5, fade=False)
+    assert [r.growth for r in s5c.forecast] == pytest.approx([s5c.implied_growth] * 5)
+    # target reached at M = H when fade is off
+    a10, _, st = _mode(fade=False, target_margin=0.30)
+    assert st.forecast[8].margin < 0.30 and st.forecast[9].margin == pytest.approx(0.30)
+
+
+def test_cap_forced_zero_outside_ebit_mode_in_solve():
+    a, w, s = _mode(cap_years=10, profit_metric="fcf_margin")
+    assert a.cap_years == 0 and s.cap_value == 0.0
+    _, _, s0 = _mode(profit_metric="fcf_margin")
+    assert s.implied_growth == s0.implied_growth
+    a, _, s = _mode(cap_years=10, growth_metric="fcf")            # EBIT mode: CAP active
+    assert a.cap_years == 10 and s.cap_value > 0
+
+
+def test_growth_margin_grid_shape_and_values():
+    a, w, s = _mode()
+    gm = s.growth_margin_grid
+    m0 = a.ebit_margin.value                                       # 25.34% -> |m0|/8 = 3.17pp -> 3.0pp
+    assert gm["margin_step"] == pytest.approx(0.03)
+    assert gm["margin"] == pytest.approx([m0 + k * 0.03 for k in range(-3, 4)])
+    assert gm["growth"] == pytest.approx([s.implied_growth + d for d in (-.09, -.06, -.03, 0, .03, .06, .09)])
+    assert len(gm["values"]) == 7 and all(len(r) == 7 for r in gm["values"])
+    assert gm["price"] == pytest.approx(PRICE)
+    assert gm["values"][3][3] == pytest.approx(PRICE, rel=0.005)                # (g*, m0) = price
+    for row in gm["values"]:
+        assert row == sorted(row)                                    # higher target margin -> higher value
+    for j in range(7):
+        col = [row[j] for row in gm["values"]]
+        assert col == sorted(col)                                    # higher growth -> higher value
+    kw = solver.model_kwargs(a, w, target_margin=gm["margin"][5])
+    ev = solver.dcf_ev(gm["growth"][1], **kw)["ev"]
+    assert gm["values"][1][5] == pytest.approx((ev - w.debt + w.cash) / SHARES, rel=1e-12)
+
+
+def test_margin_step_rule():
+    assert solver.margin_step(0.2534) == pytest.approx(0.03)
+    assert solver.margin_step(0.02) == pytest.approx(0.005)      # 0.25pp -> min 0.5pp
+    assert solver.margin_step(0.06) == pytest.approx(0.01)       # 0.75pp -> 1.0pp (half rounds up)
+    assert solver.margin_step(-0.10) == pytest.approx(0.015)   # |m0| = 10% -> 1.25pp -> 1.5pp (half up)
+
+
+def test_growth_margin_grid_drops_nonpositive_margins_and_none_cells():
+    # OE mode: columns with m* ≤ 0 are dropped
+    a, _, s = _mode(profit_metric="oe_margin", overrides={"oe_margin": 0.012})
+    gm = s.growth_margin_grid
+    assert gm["margin_step"] == pytest.approx(0.005)
+    assert gm["margin"] == pytest.approx([0.002, 0.007, 0.012, 0.017, 0.022, 0.027])
+    assert all(m > 0 for m in gm["margin"]) and all(len(r) == 6 for r in gm["values"])
+    # FCF mode keeps m* ≤ 0 columns; G = FCFF with a target ≤ 0 makes revenue undefined -> None cells
+    a, _, s = _mode(profit_metric="fcf_margin", growth_metric="fcf", overrides={"fcf_margin": 0.01})
+    gm = s.growth_margin_grid
+    assert gm["margin"] == pytest.approx([-0.005, 0.0, 0.005, 0.01, 0.015, 0.02, 0.025])
+    assert all(row[0] is None and row[1] is None for row in gm["values"])
+    assert all(v is not None for row in gm["values"] for v in row[2:])
+    assert gm["values"][3][3] == pytest.approx(PRICE, rel=0.005)
+
+
+def test_no_shares_no_per_share_outputs():
+    fund = make_fund()
+    a = b3.build(fund)
+    w = b4.compute(fund, make_market(beta_u=BETA_U), a.tax_rate.value)
+    s = solver.solve(a, w)
+    assert s.value_per_share is None and s.growth_margin_grid == {}
+    assert "value per share n/a: diluted shares not passed to B5" in s.flags
+    assert s.implied_growth == pytest.approx(0.11867, abs=5e-5)
+
+
+def test_implied_years_uses_growth_metric_history():
+    a, w, s = _mode(growth_metric="ebit")
+    assert a.hist_growth_metric == pytest.approx((12750 / 10330) ** 0.5 - 1)
+    n = s.implied_years_at_hist
+    assert n is not None and "years of EBIT growth" in s.implied_years_note
+    kw = solver.model_kwargs(a, w, target_margin=None)
+    lo, hi = int(n), int(n) + 1
+    ev_lo = solver.dcf_ev(a.hist_growth_metric, **dict(kw, horizon=lo, high_growth_years=lo))["ev"]
+    ev_hi = solver.dcf_ev(a.hist_growth_metric, **dict(kw, horizon=hi, high_growth_years=hi))["ev"]
+    assert ev_lo < s.market_ev <= ev_hi
+    # constant margins even when a target is set
+    a2, _, s2 = _mode(growth_metric="ebit", target_margin=0.30)
+    assert s2.implied_years_at_hist == pytest.approx(n, abs=1e-9)
+
+
+def test_oe_mode_terminal_growth_vs_ke():
+    a, w, _ = _mode(profit_metric="oe_margin")
+    a2 = dataclasses.replace(a, terminal_growth=dataclasses.replace(a.terminal_growth, value=KE + 0.001))
+    with pytest.raises(SolveError, match="below cost of equity"):
+        solver.solve(a2, w, shares=SHARES)
+    kw = solver.model_kwargs(a, w)
+    with pytest.raises(SolveError, match="Cost of equity is required"):
+        solver.dcf_ev(0.05, **dict(kw, cost_of_equity=None))

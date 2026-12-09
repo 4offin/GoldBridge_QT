@@ -77,6 +77,12 @@ equity (optional, for historical ROIC in B3/B5): StockholdersEquity,
           FY end, forms {10-K, 10-K/A}, same restatement/conflict rules. Never a stop: a year with no
           equity concept is left out of annual["equity"] (key absent if no year) and a note
           "equity FY{y} not reported (historical ROIC will be n/a)" is added.
+net_income (optional, for the owner-earnings mode in B3/B5; SPEC "Metric modes"): NetIncomeLoss,
+          then ProfitLoss — annual duration facts (350–380 days, forms {10-K, 10-K/A}), same
+          restatement/conflict rules. Never a stop here: a year with neither concept is left out of
+          annual["net_income"] (key absent if no year) and a note
+          "net income FY{y} not reported (owner-earnings mode will be n/a)" is added. B3 stops with
+          MissingDataError("net income", ...) only if the analyst selects an owner-earnings metric.
 
 Annual cash / st_investments: annual["cash"] and annual["st_investments"] (each FY end) are the
 very same DataPoints used in the NWC of that year (st_investments missing -> zero point noted
@@ -183,6 +189,7 @@ CHAINS: dict[str, list[str]] = {
         "StockholdersEquity",
         "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
     ],
+    "net_income": ["NetIncomeLoss", "ProfitLoss"],
 }
 FLOW_ITEMS = ["revenue", "ebit", "pretax", "tax", "da", "capex", "interest"]
 
@@ -502,6 +509,7 @@ def extract(facts: dict, company: models.CompanyInfo, averaging_years: int = 3,
 
     annual: dict[str, dict[int, models.DataPoint]] = {k: {} for k in FLOW_ITEMS + ["nwc", "debt", "cash", "st_investments"]}
     equity: dict[int, models.DataPoint] = {}
+    net_income: dict[int, models.DataPoint] = {}
     components: dict[str, list[models.DataPoint]] = {}
 
     for e in ends:  # newest first, so an error names the latest missing year
@@ -553,8 +561,16 @@ def extract(facts: dict, company: models.CompanyInfo, averaging_years: int = 3,
         else:
             ctx.notes.append(f"equity FY{fy} not reported (historical ROIC will be n/a)")
 
+        ni = ctx.chain("net_income", CHAINS["net_income"], e, ANNUAL_FORMS, "annual", fy)
+        if ni is not None:
+            net_income[fy] = ni
+        else:
+            ctx.notes.append(f"net income FY{fy} not reported (owner-earnings mode will be n/a)")
+
     if equity:
         annual["equity"] = equity
+    if net_income:
+        annual["net_income"] = net_income
     fiscal_years = sorted(fy_of.values())
 
     # ---------- revenue 5 years before the latest FY ----------
