@@ -25,7 +25,8 @@ DAMODARAN_ERP_URL = "https://pages.stern.nyu.edu/~adamodar/pc/implprem/ERPbymont
 FRED_DGS10_URL = "https://fred.stlouisfed.org/graph/fredgraph.csv?id=DGS10&cosd={start}&coed={end}"
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?period1={p1}&period2={p2}&interval=1d"
 
-DEFAULT_HORIZON = 5
+DEFAULT_HORIZON = 10
+HIGH_GROWTH_YEARS = 3   # years at the solved growth g; then linear fade to terminal growth by DEFAULT_HORIZON
 DEFAULT_AVERAGING_YEARS = 3
 DEFAULT_TERMINAL_GROWTH = 0.025
 FINANCIAL_SIC_RANGE = (6000, 6799)

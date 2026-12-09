@@ -112,7 +112,8 @@ class MarketInputs:
 @dataclass
 class Assumptions:
     averaging_years: int
-    horizon: int                      # 5
+    horizon: int                      # 10 (explicit forecast years)
+    high_growth_years: int = 3        # years at the solved growth g, then linear fade to g_T by `horizon`
     base_year: int
     base_revenue: DataPoint
     ebit_margin: DataPoint

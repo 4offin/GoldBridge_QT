@@ -3,7 +3,7 @@
 Read `../AGENTS.md` first. Component IDs below are used everywhere: module docstrings, tests (`test_B2_*.py`), log entries, Excel Sources sheet.
 
 ## Question
-What revenue CAGR over the next 5 years does today's share price imply?
+What revenue growth for the next 3 years, fading linearly to terminal growth by year 10, does today's share price imply?
 
 ## Scope (v1)
 - US companies filing 10-K, reporting in USD. Non-financial: SIC 6000–6799 → `ScopeError`.
@@ -87,8 +87,11 @@ System level: **1 Code**. No LLM in v1 (deterministic math and structured data; 
 - Flag if beta industry has < 10 firms.
 
 ## B5 model (Excel B6 must reproduce exactly with live formulas)
-For t = 1..H (H = 5):
-- Rev_t = Rev_{t−1} × (1 + g), Rev_0 = base revenue
+For t = 1..H (H = 10; user decision: 10 years with fade):
+- Growth path: g_t = g for t ≤ M (M = 3 high-growth years, config.HIGH_GROWTH_YEARS);
+  for M < t ≤ H: g_t = g − (g − g_T) × (t − M) / (H − M)  (linear fade, reaches g_T in year H).
+  The solver solves for g (the year 1–3 rate). If H ≤ M there is no fade (constant g).
+- Rev_t = Rev_{t−1} × (1 + g_t), Rev_0 = base revenue
 - EBIT_t = Rev_t × ebit_margin; NOPAT_t = EBIT_t × (1 − tax_rate)
 - DA_t = Rev_t × da_pct; Capex_t = Rev_t × capex_pct; ΔNWC_t = (Rev_t − Rev_{t−1}) × nwc_pct
 - FCFF_t = NOPAT_t + DA_t − Capex_t − ΔNWC_t
@@ -113,7 +116,7 @@ For t = 1..H (H = 5):
 - Market EV = E + D − Cash
 - Solve g such that DCF EV = Market EV: bisection on [−0.5, 1.0], tolerance |diff| < 0.01 ($mm) or 200 iterations; if no sign change → `SolveError` with message.
 - Outputs: implied g, forecast table, TV share = PV_TV / DCF EV (flag if > 75%), hist CAGR, gap.
-- Grids: implied g for WACC ∈ {base −2pp … +2pp, step 1pp} × g_T ∈ {1.5, 2.0, 2.5, 3.0, 3.5%} (cells where g_T ≥ WACC → None); implied g for H ∈ {5, 7, 10, 15} with TV share and final-year revenue.
+- Grids: implied g for WACC ∈ {base −2pp … +2pp, step 1pp} × g_T ∈ {1.5, 2.0, 2.5, 3.0, 3.5%} (cells where g_T ≥ WACC → None); implied g for H ∈ {5, 7, 10, 15} (same rule: M = 3 years at g, then linear fade to g_T by year H) with TV share and final-year revenue.
 
 ## Units
 $mm for money (convert XBRL USD by /1e6), shares in mm, rates as decimals.
