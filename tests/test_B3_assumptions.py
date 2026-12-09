@@ -2,6 +2,9 @@
 
 Normal case: 3y averages match hand-computed means; base revenue = latest FY.
 Missing / failure cases: tax clamp, negative economics, missing line, hist CAGR n/a, overrides.
+Historical ROIC (hand-computed): IC = equity + debt − cash − ST inv.; equity FY2022..FY2025 = 60000, 64000,
+68000, 72000; debt 15000 = cash 15000, no ST investments → IC = equity. ROIC_y = EBIT_y (1 − t) / avg IC.
+Missing equity → None + flag; cap_years > 0 with ROIC n/a → forced to 0 + flag; cap_years outside 0–20 → error.
 Also provides make_fund() used by the B4/B5 tests.
 """
 from datetime import date
@@ -25,6 +28,8 @@ BASE = {
     "nwc":     {2022: 3800, 2023: 4130, 2024: 4550, 2025: 5000},
     "debt":    {2022: 15000, 2023: 15000, 2024: 15000, 2025: 15000},
     "interest": {2022: 600, 2023: 600, 2024: 600, 2025: 600},
+    "equity":  {2022: 60000, 2023: 64000, 2024: 68000, 2025: 72000},
+    "cash":    {2022: 15000, 2023: 15000, 2024: 15000, 2025: 15000},
 }
 LATEST = {"debt": 15000, "cash": 15000, "st_investments": 0, "diluted_shares": 1000}
 
@@ -119,14 +124,81 @@ def test_missing_line_stops():
         assumptions.build(make_fund(annual))
 
 
-def test_terminal_roic_input():
+T = (0.18 + 0.17 + 0.18) / 3
+HIST_ROIC = ((10330 * (1 - T) / 62000) + (11590 * (1 - T) / 66000) + (12750 * (1 - T) / 70000)) / 3   # ≈ 14.391%
+
+
+def test_historical_roic_hand_computed():
     a = assumptions.build(make_fund())
-    assert a.terminal_roic is None                       # None = WACC (applied in B5)
-    a = assumptions.build(make_fund(), terminal_roic=0.15)
-    dp = a.terminal_roic
-    assert dp.name == "terminal_roic" and dp.value == 0.15 and dp.unit == "rate"
-    assert dp.source.source == "analyst assumption"
-    assert dp.source.description == "Return on new capital in terminal period"
-    for bad in (0.0, -0.1, 1.0, 1.5):
-        with pytest.raises(RdcfError, match="Terminal ROIC"):
-            assumptions.build(make_fund(), terminal_roic=bad)
+    assert a.historical_roic is not None
+    assert a.historical_roic.value == pytest.approx(HIST_ROIC, rel=1e-12)
+    assert a.historical_roic.value == pytest.approx(0.14391, abs=5e-5)
+    assert a.historical_roic.name == "historical_roic" and a.historical_roic.unit == "rate"
+    assert a.historical_roic.source.source == "derived"
+    assert "FY2023–FY2025" in a.historical_roic.source.description
+    assert "equity + debt − cash − ST investments" in a.historical_roic.source.description
+    assert a.yearly_ratios["roic"] == pytest.approx({2023: 10330 * (1 - T) / 62000, 2024: 11590 * (1 - T) / 66000,
+                                                     2025: 12750 * (1 - T) / 70000}, rel=1e-12)
+    assert a.cap_years == 0 and a.flags == []
+
+
+def test_historical_roic_st_investments_and_tax_override():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual["st_investments"] = {2024: 2000}            # other years not reported -> 0
+    a = assumptions.build(make_fund(annual), overrides={"tax_rate": 0.21})
+    # IC: 2022 60000, 2023 64000, 2024 68000 - 2000 = 66000, 2025 72000; NOPAT uses the overridden 21%
+    exp = [10330 * 0.79 / 62000, 11590 * 0.79 / 65000, 12750 * 0.79 / 69000]
+    assert a.historical_roic.value == pytest.approx(_mean(exp), rel=1e-12)
+
+
+def test_historical_roic_uses_clamped_tax():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual["tax"].update({2023: 4000, 2024: 4000, 2025: 4000})
+    a = assumptions.build(make_fund(annual))
+    exp = [10330 * 0.75 / 62000, 11590 * 0.75 / 66000, 12750 * 0.75 / 70000]
+    assert a.historical_roic.value == pytest.approx(_mean(exp), rel=1e-12)
+
+
+@pytest.mark.parametrize("drop,reason", [(("equity", 2022), "equity FY2022 not reported"),
+                                          (("equity", 2024), "equity FY2024 not reported"),
+                                          (("cash", 2023), "cash FY2023 not reported")])
+def test_historical_roic_missing_input_is_na_not_stop(drop, reason):
+    annual = {k: dict(v) for k, v in BASE.items()}
+    del annual[drop[0]][drop[1]]
+    a = assumptions.build(make_fund(annual))
+    assert a.historical_roic is None and "roic" not in a.yearly_ratios
+    assert f"Historical ROIC n/a ({reason}): competitive-advantage period not available" in a.flags
+
+
+def test_historical_roic_negative_ic_is_na():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual["equity"] = {2022: -30000, 2023: -30000, 2024: -30000, 2025: -30000}   # buyback-heavy: IC < 0
+    a = assumptions.build(make_fund(annual), cap_years=5)
+    assert a.historical_roic is None and a.cap_years == 0
+    assert any(f.startswith("Historical ROIC n/a (average invested capital FY2023") for f in a.flags)
+
+
+def test_cap_years_stored_and_validated():
+    assert assumptions.build(make_fund(), cap_years=10).cap_years == 10
+    assert assumptions.build(make_fund(), cap_years=20).cap_years == 20
+    for bad in (-1, 21, 2.5, True, "5"):
+        with pytest.raises(RdcfError, match="Competitive advantage period"):
+            assumptions.build(make_fund(), cap_years=bad)
+
+
+def test_cap_forced_to_zero_when_roic_na():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    del annual["equity"]
+    a = assumptions.build(make_fund(annual), cap_years=5)
+    assert a.historical_roic is None and a.cap_years == 0
+    assert "Competitive advantage period set to 0 years (requested 5): historical ROIC n/a" in a.flags
+
+
+def test_cap_forced_to_zero_when_roic_not_positive():
+    annual = {k: dict(v) for k, v in BASE.items()}
+    annual["ebit"].update({2023: 20000, 2024: -9000, 2025: -9000})    # mean margin still > 0 (10.6%)
+    annual["equity"] = {2022: 100000, 2023: 100000, 2024: 1000, 2025: 1000}
+    a = assumptions.build(make_fund(annual), cap_years=5)
+    assert a.historical_roic is not None and a.historical_roic.value < 0      # shown, but not used
+    assert a.cap_years == 0
+    assert any(f.startswith("Competitive advantage period set to 0 years (requested 5): historical ROIC -") for f in a.flags)

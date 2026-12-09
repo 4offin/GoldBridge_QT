@@ -144,10 +144,14 @@ with col1:
                             help=prep.price.source.description if prep.price else "Enter manually")
     tg = st.number_input("Terminal growth (%)", value=config.DEFAULT_TERMINAL_GROWTH * 100, step=0.1,
                          format="%.2f", help="Usual range 2–3% for US companies; must be below WACC.")
-    use_roic = st.checkbox("Set terminal ROIC (default: = WACC)",
-                           help="Return on new capital after year 5. Terminal reinvestment = g / ROIC (Damodaran). "
-                                "Default ROIC = WACC: growth after year 5 adds no value.")
-    roic = st.number_input("Terminal ROIC (%)", value=15.0, step=0.5, format="%.2f", disabled=not use_roic)
+    hroic = preview.historical_roic
+    cap_years = st.slider(
+        "Years the company keeps its historical ROIC", min_value=0, max_value=20, value=0, step=1,
+        disabled=hroic is None,
+        help=(f"Historical ROIC ({prep.averaging_years}y avg, SEC): {hroic.value:.1%}. " if hroic is not None else
+              "Historical ROIC n/a (equity not reported or invested capital ≤ 0): slider disabled. ")
+             + "After year 5 the company keeps earning this ROIC on new investment for N years, then returns fall "
+               "to WACC (McKinsey continuing value with a competitive advantage period). 0 = current model.")
 with col2:
     st.markdown("**Discount rate inputs**")
     rf = st.number_input("Risk-free rate, 10y Treasury (%)", value=prep.rf.value * 100 if prep.rf else 0.0,
@@ -186,7 +190,7 @@ choices = pipeline.Choices(
     erp=_changed(erp, prep.erp.value if prep.erp else None),
     unlevered_beta=None if abs(beta - b) < 5e-5 else beta,
     terminal_growth=tg / 100,
-    terminal_roic=roic / 100 if use_roic else None,
+    cap_years=int(cap_years),
     ratio_overrides={k: v / 100 for k, v in ratio_inputs.items()
                      if abs(v / 100 - getattr(preview, k).value) >= 5e-6},
 )
@@ -207,14 +211,19 @@ res = ss.get("result")
 if res:
     r, xlsx, log = res
     s, w, a = r.solve, r.wacc, r.assumptions
-    m1, m2, m3, m4 = st.container(key="metrics").columns(4)
+    m1, m2, m5, m3, m4 = st.container(key="metrics").columns(5)
     m1.metric(f"Implied revenue growth, FY{a.base_year + 1}–FY{a.base_year + a.horizon}", f"{s.implied_growth:.1%}")
     m2.metric("Historical growth, last 5 years", f"{a.hist_cagr_5y:.1%}" if a.hist_cagr_5y is not None else "n/a",
               delta=f"{(s.implied_growth - a.hist_cagr_5y) * 100:+.1f} pp gap" if a.hist_cagr_5y is not None else None,
               delta_color="off")
     m3.metric("WACC", f"{w.wacc:.2%}", help=f"Ke {w.cost_of_equity:.2%} (β {w.levered_beta:.2f}), "
               f"Kd after tax {w.kd_aftertax:.2%}" if w.kd_aftertax is not None else f"Ke {w.cost_of_equity:.2%}")
-    m4.metric("Value from terminal value", f"{s.tv_share:.0%}")
+    m4.metric("Value from terminal value", f"{s.tv_share:.0%}",
+              help="Share of the DCF value that comes from the years after the 5-year forecast.")
+    m5.metric("Years of historical growth priced in",
+              f"{s.implied_years_at_hist:.1f} yrs" if s.implied_years_at_hist is not None else "n/a",
+              help="How many years the company must keep growing at its last-5-year rate for the DCF to equal "
+                   "today's price (Mauboussin). " + (s.implied_years_note or ""))
     for fl in r.flags + a.flags + w.flags + s.flags:
         st.warning(fl)
     st.caption(f"Market EV ${s.market_ev:,.0f}mm = market cap ${w.market_cap:,.0f}mm + debt ${w.debt:,.0f}mm "

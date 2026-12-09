@@ -27,11 +27,14 @@ TAXR = [0.18, 0.18, 0.17, 0.18]
 DA = [1520.0, 1650.0, 1820.0, 2000.0]
 CAPEX = [2280.0, 2480.0, 2730.0, 3000.0]
 NWC = [3800.0, 4130.0, 4550.0, 5000.0]
+EQUITY = [60000.0, 64000.0, 68000.0, 72000.0]   # for historical ROIC (B3)
 CONCEPT = {"revenue": "us-gaap:Revenues", "ebit": "us-gaap:OperatingIncomeLoss",
            "pretax": "us-gaap:IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest",
            "tax": "us-gaap:IncomeTaxExpenseBenefit", "da": "us-gaap:DepreciationDepletionAndAmortization",
            "capex": "us-gaap:PaymentsToAcquirePropertyPlantAndEquipment", "nwc": "derived from AssetsCurrent, LiabilitiesCurrent",
-           "debt": "sum of debt components", "interest": "us-gaap:InterestExpense"}
+           "debt": "sum of debt components", "interest": "us-gaap:InterestExpense",
+           "equity": "us-gaap:StockholdersEquity", "cash": "us-gaap:CashAndCashEquivalentsAtCarryingValue",
+           "st_investments": "us-gaap:ShortTermInvestments"}
 URL = "https://data.sec.gov/api/xbrl/companyfacts/CIK0000000001.json"
 TS = "2026-12-09T10:00:00"
 PRICE, SHARES, DEBT, CASH, STI = 210.0, 1000.0, 15000.0, 12000.0, 3000.0
@@ -43,15 +46,16 @@ def sec(item, fy, value, unit="$mm", note="", acc=None, filed=None):
         source="SEC XBRL", description=f"{CONCEPT.get(item, item)}, 10-K FY{fy}", url=URL, retrieved_at=TS,
         concept=CONCEPT.get(item, item), form="10-K", accession=acc or f"0000000001-{fy + 1 - 2000:02d}-000010",
         filed=filed or f"{fy + 1}-02-01", period_end=f"{fy}-12-31",
-        period_start=f"{fy}-01-01" if item not in ("debt", "nwc") else "", note=note), fy)
+        period_start=f"{fy}-01-01" if item not in ("debt", "nwc", "equity", "cash", "st_investments") else "", note=note), fy)
 
 
 def make_run(*, overrides=None, tax_rates=None, with_rev5=True, with_sti=True, terminal_growth=0.025,
-             terminal_roic=None) -> RunResult:
+             cap_years=0, with_equity=True) -> RunResult:
     tax_rates = tax_rates or TAXR
     co = CompanyInfo("EXMP", 1, "Example Corp", "3571", "Electronic Computers", "1231", ["NASDAQ"],
                      SourceRef("SEC submissions", "company info", "https://data.sec.gov/submissions/CIK0000000001.json", TS))
-    annual = {k: {} for k in ["revenue", "ebit", "pretax", "tax", "da", "capex", "nwc", "debt", "interest"]}
+    annual = {k: {} for k in ["revenue", "ebit", "pretax", "tax", "da", "capex", "nwc", "debt", "interest",
+                              "cash", "st_investments"] + (["equity"] if with_equity else [])}
     for i, fy in enumerate(YEARS):
         annual["revenue"][fy] = sec("revenue", fy, REV[i])
         annual["ebit"][fy] = sec("ebit", fy, EBIT[i])
@@ -61,6 +65,11 @@ def make_run(*, overrides=None, tax_rates=None, with_rev5=True, with_sti=True, t
         annual["capex"][fy] = sec("capex", fy, CAPEX[i])
         annual["nwc"][fy] = sec("nwc", fy, NWC[i])
         annual["debt"][fy] = sec("debt", fy, DEBT)
+        annual["cash"][fy] = sec("cash", fy, CASH)
+        annual["st_investments"][fy] = sec("st_investments", fy, STI if with_sti else 0.0,
+                                           note="" if with_sti else "not reported → 0")
+        if with_equity:
+            annual["equity"][fy] = sec("equity", fy, EQUITY[i])
     annual["interest"][2025] = sec("interest", 2025, 600.0)
     latest = {
         "debt": sec("debt", 2025, DEBT), "cash": sec("cash", 2025, CASH),
@@ -86,7 +95,7 @@ def make_run(*, overrides=None, tax_rates=None, with_rev5=True, with_sti=True, t
         unlevered_beta=DataPoint("unlevered_beta", beta_u, "x", SourceRef("Damodaran betas.xls", "cash-corrected unlevered beta", "https://pages.stern.nyu.edu/y", TS, "Unlevered beta corrected for cash")),
         industry_firms=42,
     )
-    a = b3.build(fund, 3, terminal_growth, overrides, terminal_roic=terminal_roic)
+    a = b3.build(fund, 3, terminal_growth, overrides, cap_years=cap_years)
     w = b4.compute(fund, market, a.tax_rate.value)
     s = b5.solve(a, w)
     return RunResult("20261209-100000-EXMP", TS, "0.1.0", co, fund, market, a, w, s, ["synthetic run flag"])

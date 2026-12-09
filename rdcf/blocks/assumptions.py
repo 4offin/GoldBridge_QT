@@ -5,17 +5,23 @@ Purpose:   turn extracted fundamentals into the operating assumptions of the DCF
            years), base revenue, terminal growth, historical 5-year revenue CAGR.
 Level:     1 Code (deterministic arithmetic, one right answer; no LLM).
 Inputs:    Fundamentals (B2) with N+1 fiscal years; averaging window N (I4); terminal growth (I5);
-           optional terminal ROIC (return on new capital after year H; None = WACC, set in B5);
+           competitive advantage period cap_years (0–20, analyst slider; McKinsey continuing value in B5);
            optional analyst overrides {ebit_margin, tax_rate, da_pct, capex_pct, nwc_pct}.
 Outputs:   Assumptions — every value a DataPoint with SourceRef ("derived" or "analyst override"),
-           per-year ratios in yearly_ratios (for the Excel sheet), flags.
+           per-year ratios in yearly_ratios (for the Excel sheet, incl. "roic"), historical ROIC, cap_years, flags.
+ROIC:      historical ROIC (SPEC B5 "Historical ROIC"): for each FY y in the window
+           IC_y = equity_y + debt_y − cash_y − st_investments_y (FY end; st_investments missing → 0),
+           NOPAT_y = EBIT_y × (1 − tax rate used by the model, after clamp/override),
+           ROIC_y = NOPAT_y / ((IC_{y−1} + IC_y) / 2); historical ROIC = mean. Equity / debt / cash missing
+           in a needed year or average IC ≤ 0 → None + flag "Historical ROIC n/a (reason): ..." (never a stop).
+           cap_years > 0 with ROIC None or ≤ 0 → cap_years forced to 0 + flag.
 Failure:   - MissingDataError if a fiscal year needed for an average lacks a required line.
            - NegativeEconomicsError if the EBIT margin <= 0 or the base-year FCFF at g = 0
              (Rev0*m*(1-t) + Rev0*da - Rev0*capex, delta NWC = 0) <= 0. Checked on the final
              values used by the model (i.e. after overrides).
            - Tax rate average < 0 or > 0.35 (or undefined because pretax = 0) -> 0.25 used + flag.
-           - RdcfError for an unknown override key, an invalid averaging window, or a terminal ROIC
-             outside (0, 1).
+           - RdcfError for an unknown override key, an invalid averaging window, or cap_years not an
+             integer in [0, 20].
 Spec:      SPEC.md section "B3 assumptions".
 """
 from __future__ import annotations
@@ -34,6 +40,7 @@ from rdcf.models import (
 )
 
 COMPONENT_ID = "B3"
+MAX_CAP_YEARS = 20
 
 OVERRIDE_KEYS = ("ebit_margin", "tax_rate", "da_pct", "capex_pct", "nwc_pct")
 
@@ -65,12 +72,12 @@ def build(
     averaging_years: int = config.DEFAULT_AVERAGING_YEARS,
     terminal_growth: float = config.DEFAULT_TERMINAL_GROWTH,
     overrides: Optional[dict[str, float]] = None,
-    terminal_roic: Optional[float] = None,
+    cap_years: int = 0,
 ) -> Assumptions:
     overrides = dict(overrides or {})
-    if terminal_roic is not None and not (0 < terminal_roic < 1):
-        raise RdcfError(f"[{COMPONENT_ID}] Terminal ROIC must be between 0% and 100% (got {terminal_roic:.2%}). "
-                        f"Leave it empty to use WACC.")
+    if isinstance(cap_years, bool) or not isinstance(cap_years, int) or not (0 <= cap_years <= MAX_CAP_YEARS):
+        raise RdcfError(f"[{COMPONENT_ID}] Competitive advantage period must be a whole number of years between 0 "
+                        f"and {MAX_CAP_YEARS} (got {cap_years!r}).")
     unknown = set(overrides) - set(OVERRIDE_KEYS)
     if unknown:
         raise RdcfError(f"[{COMPONENT_ID}] Unknown override(s): {', '.join(sorted(unknown))}. "
@@ -166,11 +173,23 @@ def build(
         description="terminal growth (I5)" + (" — tool default" if terminal_growth == config.DEFAULT_TERMINAL_GROWTH else " — set by analyst"),
     )
 
+    roic, roic_yearly, reason = historical_roic(fund, window, values["tax_rate"].value)
     roic_dp: Optional[DataPoint] = None
-    if terminal_roic is not None:
-        roic_dp = DataPoint(name="terminal_roic", value=float(terminal_roic), unit="rate",
-                            source=SourceRef(source="analyst assumption",
-                                             description="Return on new capital in terminal period"))
+    if roic is None:
+        flags.append(f"Historical ROIC n/a ({reason}): competitive-advantage period not available")
+    else:
+        yearly["roic"] = roic_yearly
+        roic_dp = DataPoint(
+            name="historical_roic", value=roic, unit="rate",
+            source=SourceRef(source="derived",
+                             description=f"{len(window)}y average of NOPAT / avg invested capital "
+                                         f"(equity + debt − cash − ST investments), {span}"),
+            fiscal_year=base_year,
+        )
+    if cap_years > 0 and (roic_dp is None or roic_dp.value <= 0):
+        why = "historical ROIC n/a" if roic_dp is None else f"historical ROIC {roic_dp.value:.2%} ≤ 0"
+        flags.append(f"Competitive advantage period set to 0 years (requested {cap_years}): {why}")
+        cap_years = 0
 
     return Assumptions(
         averaging_years=averaging_years,
@@ -186,5 +205,37 @@ def build(
         hist_cagr_5y=hist,
         yearly_ratios=yearly,
         flags=flags,
-        terminal_roic=roic_dp,
+        historical_roic=roic_dp,
+        cap_years=cap_years,
     )
+
+
+def historical_roic(fund: Fundamentals, window: list[int], tax_rate: float
+                    ) -> tuple[Optional[float], dict[int, float], str]:
+    """(mean ROIC, {fy: ROIC_y}, reason if n/a). Needs IC for every FY in `window` and the FY before it."""
+    def ic(fy: int) -> tuple[Optional[float], str]:
+        parts = {}
+        for item in ("equity", "debt", "cash"):
+            dp = fund.annual.get(item, {}).get(fy)
+            if dp is None or dp.value is None:
+                return None, f"{item} FY{fy} not reported"
+            parts[item] = float(dp.value)
+        sti = fund.annual.get("st_investments", {}).get(fy)
+        sti_v = 0.0 if sti is None or sti.value is None else float(sti.value)
+        return parts["equity"] + parts["debt"] - parts["cash"] - sti_v, ""
+
+    if not window:
+        return None, {}, "no fiscal years"
+    ics: dict[int, float] = {}
+    for fy in [window[0] - 1] + list(window):
+        v, why = ic(fy)
+        if v is None:
+            return None, {}, why
+        ics[fy] = v
+    yearly: dict[int, float] = {}
+    for fy in window:
+        avg_ic = (ics[fy - 1] + ics[fy]) / 2
+        if avg_ic <= 0:
+            return None, {}, f"average invested capital FY{fy} = {avg_ic:,.0f} $mm ≤ 0"
+        yearly[fy] = _value(fund, "ebit", fy) * (1 - tax_rate) / avg_ic
+    return sum(yearly.values()) / len(yearly), yearly, ""

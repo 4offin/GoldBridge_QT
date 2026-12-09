@@ -119,3 +119,16 @@ def test_reproducible(offline):
     """Same saved inputs -> same result (AGENTS.md test layer 4, offline replay)."""
     g = [_run(offline, "MSFT")[1].solve.implied_growth for _ in range(3)]
     assert max(g) - min(g) < 1e-12
+
+
+def test_cap_years_and_implied_years_msft(offline):
+    """Historical ROIC from SEC equity; CAP slider lowers the implied growth when ROIC > WACC; implied years shown."""
+    p, r0, _, _ = _run(offline, "MSFT")
+    a = r0.assumptions
+    assert a.historical_roic is not None and a.historical_roic.value > r0.wacc.wacc
+    assert a.cap_years == 0
+    assert r0.solve.implied_years_at_hist is not None and r0.solve.implied_years_at_hist > 0
+    _, r10, _, _ = _run(offline, "MSFT", cap_years=10)
+    assert r10.assumptions.cap_years == 10
+    assert r10.solve.implied_growth < r0.solve.implied_growth
+    assert abs(r10.solve.difference) < 0.01

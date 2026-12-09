@@ -3,11 +3,14 @@
 Golden inputs (prototype): base revenue 50000 $mm (FY2025); 3y averages FY2023–FY2025 of EBIT margin,
 D&A %, capex %, NWC % (see GOLDEN); tax 17.67%; WACC 8.76% (Ke 9.15%, Kd 4% pre-tax, E 210000, D 15000);
 g_T 2.5%; market EV 210000 $mm; horizon 5.
-Terminal value (Damodaran, user decision 2026-12-09): TV = NOPAT_{H+1} × (1 − g_T/ROIC_T) / (WACC − g_T),
-ROIC_T = WACC by default (TV = NOPAT_{H+1} / WACC).
-Golden outputs (default ROIC = WACC): implied g 14.587%, TV share 75.45%, sum PV FCFF 51551 $mm.
-  (previous rule TV = FCFF_H(1+g_T)/(WACC−g_T): g 11.068%, TV share 77.35%, sum PV 47576.)
-With analyst ROIC_T = 20%: implied g 10.647%, TV share 77.56%, sum PV 47121 $mm.
+Terminal value (McKinsey continuing value, user decision): NOPAT_{H+1} = NOPAT_H (1 + g_T); K = g_T / ROIC;
+CV = NOPAT_{H+1}/WACC + K × NOPAT_{H+1} × N × (ROIC − WACC) / (WACC (1 + WACC)), N = CAP years, ROIC = historical.
+Golden outputs, CAP 0 (TV = NOPAT_{H+1}/WACC, identical to the former default ROIC = WACC):
+  implied g 14.587%, TV share 75.45%, sum PV FCFF 51551 $mm.
+Historical ROIC of the prototype fundamentals (B3): 14.391%.
+CAP 10 (ROIC 14.391%): implied g 12.904%, TV share 76.38%, sum PV 49612 $mm, CAP term 20142 $mm.
+CAP 10 with ROIC 30%: implied g 11.648%; CAP 10 with ROIC 5% (< WACC): implied g 18.325%.
+Implied years at the historical CAGR 10.76% (CAP 0): 7.31 years (EV(7) = 206004, EV(8) = 218894, market 210000).
 """
 import dataclasses
 
@@ -133,51 +136,136 @@ def test_solve_error_unreachable():
         solver.solve_growth(1e12, **GOLDEN)
 
 
-def test_default_roic_tv_is_nopat_over_wacc():
+def test_cap0_tv_is_nopat_over_wacc_exactly():
     for g in (-0.05, 0.03, 0.12):
         r = solver.dcf_ev(g, **GOLDEN)
         nopat_t = r["rows"][-1].nopat * (1 + GOLDEN["terminal_growth"])
         assert r["nopat_terminal"] == pytest.approx(nopat_t, rel=1e-14)
-        assert r["reinvestment_rate"] == pytest.approx(GOLDEN["terminal_growth"] / GOLDEN["wacc"], rel=1e-14)
-        assert r["tv"] == pytest.approx(nopat_t / GOLDEN["wacc"], rel=1e-12)
-        assert r == solver.dcf_ev(g, **GOLDEN, terminal_roic=GOLDEN["wacc"])   # None == explicit WACC
+        assert r["tv"] == nopat_t / GOLDEN["wacc"] and r["cap_value"] == 0.0
+        assert r == solver.dcf_ev(g, **GOLDEN, cap_years=0, historical_roic=0.30)   # N = 0 -> ROIC irrelevant
+        assert r == solver.dcf_ev(g, **GOLDEN, cap_years=10, historical_roic=None)  # ROIC n/a -> no CAP term
+        assert r == solver.dcf_ev(g, **GOLDEN, cap_years=10, historical_roic=-0.05) # ROIC <= 0 -> n/a
 
 
-def test_analyst_roic_raises_tv_and_lowers_implied_g(run):
+def test_mckinsey_cv_formula():
+    r = solver.dcf_ev(0.05, **GOLDEN, cap_years=10, historical_roic=0.30)
+    w, gt, nt = GOLDEN["wacc"], GOLDEN["terminal_growth"], r["nopat_terminal"]
+    k = gt / 0.30
+    cap = k * nt * 10 * (0.30 - w) / (w * (1 + w))
+    assert r["investment_rate"] == pytest.approx(k)
+    assert r["cap_value"] == pytest.approx(cap, rel=1e-12)
+    assert r["tv"] == pytest.approx(nt / w + cap, rel=1e-12)
+    assert r["pv_tv"] == pytest.approx(r["tv"] * r["rows"][-1].discount_factor, rel=1e-12)
+
+
+def test_golden_cap0_equals_previous_default(run):
+    a, w, s = run
+    assert a.cap_years == 0 and a.historical_roic.value == pytest.approx(0.14391, abs=5e-5)
+    assert s.implied_growth == pytest.approx(0.14587, abs=5e-5)          # previous ROIC = WACC golden
+    assert s.cap_value == 0.0
+    assert s.nopat_terminal == pytest.approx(s.forecast[-1].nopat * 1.025, rel=1e-12)
+    assert s.terminal_value == pytest.approx(s.nopat_terminal / w.wacc, rel=1e-12)
+
+
+def test_cap10_with_high_roic_raises_tv_and_lowers_implied_g(run):
     a, w, s = run
     base = solver.dcf_ev(0.05, **GOLDEN)
-    hi = solver.dcf_ev(0.05, **GOLDEN, terminal_roic=0.20)
-    assert hi["tv"] > base["tv"] and hi["reinvestment_rate"] == pytest.approx(0.125)
-    g, _ = solver.solve_growth(MARKET_EV, **GOLDEN, terminal_roic=0.20)
-    assert g == pytest.approx(0.10647, abs=5e-5)
-    a2 = b3.build(make_fund(), terminal_roic=0.20)
-    assert a2.terminal_roic.value == 0.20 and a2.terminal_roic.source.source == "analyst assumption"
-    s2 = solver.solve(a2, w)
-    assert s2.implied_growth == pytest.approx(g, abs=1e-9)
-    assert s2.implied_growth < s.implied_growth
-    assert s2.tv_share == pytest.approx(0.7756, abs=5e-4)
-    assert abs(s2.difference) < 0.01
-    # grids use the analyst ROIC in every cell; base cell = main solve
-    assert s2.wacc_g_grid["values"][2][2] == pytest.approx(s2.implied_growth, abs=1e-6)
-    assert s2.horizon_grid[0]["implied_growth"] == pytest.approx(s2.implied_growth)
+    hi = solver.dcf_ev(0.05, **GOLDEN, cap_years=10, historical_roic=0.30)
+    assert hi["tv"] > base["tv"] and hi["cap_value"] > 0
+    g30, _ = solver.solve_growth(MARKET_EV, **GOLDEN, cap_years=10, historical_roic=0.30)
+    assert g30 == pytest.approx(0.11648, abs=5e-5) and g30 < s.implied_growth
+    # through B3/B5 with the historical ROIC (14.39% > WACC 8.76%)
+    a10 = b3.build(make_fund(), cap_years=10)
+    s10 = solver.solve(a10, w)
+    assert s10.implied_growth == pytest.approx(0.12904, abs=5e-5) and s10.implied_growth < s.implied_growth
+    assert s10.tv_share == pytest.approx(0.7638, abs=5e-4)
+    assert s10.cap_value == pytest.approx(20142, abs=1)
+    assert abs(s10.difference) < 0.01
+    assert s10.terminal_value == pytest.approx(s10.nopat_terminal / w.wacc + s10.cap_value, rel=1e-12)
+    # grids keep CAP 10 and the fixed historical ROIC; base cells = main solve
+    assert s10.wacc_g_grid["values"][2][2] == pytest.approx(s10.implied_growth, abs=1e-6)
+    assert s10.horizon_grid[0]["implied_growth"] == pytest.approx(s10.implied_growth)
 
 
-def test_grid_default_roic_follows_cell_wacc(run):
-    a, w, s = run
+def test_cap_with_roic_below_wacc_lowers_tv():
+    base = solver.dcf_ev(0.05, **GOLDEN)
+    lo = solver.dcf_ev(0.05, **GOLDEN, cap_years=10, historical_roic=0.05)
+    assert lo["tv"] < base["tv"] and lo["cap_value"] < 0
+    g, _ = solver.solve_growth(MARKET_EV, **GOLDEN, cap_years=10, historical_roic=0.05)
+    assert g == pytest.approx(0.18325, abs=5e-5)
+
+
+def test_roic_none_cap5_forced_to_zero(run):
+    _, w, s = run
+    fund = make_fund()
+    del fund.annual["equity"]
+    a = b3.build(fund, cap_years=5)
+    assert a.cap_years == 0 and a.historical_roic is None
+    assert any("Competitive advantage period set to 0 years" in f for f in a.flags)
+    s2 = solver.solve(a, w)
+    assert s2.implied_growth == pytest.approx(s.implied_growth, abs=1e-9) and s2.cap_value == 0.0
+
+
+def test_grid_cap_uses_fixed_roic_and_cell_wacc():
+    fund = make_fund()
+    a = b3.build(fund, cap_years=10)
+    w = b4.compute(fund, make_market(beta_u=BETA_U), a.tax_rate.value)
+    s = solver.solve(a, w)
+    roic = a.historical_roic.value
     for i, wv in enumerate(s.wacc_g_grid["wacc"]):
         for j, gt in enumerate(s.wacc_g_grid["g"]):
             v = s.wacc_g_grid["values"][i][j]
             if v is None:
                 continue
-            kw = dict(GOLDEN, wacc=wv, terminal_growth=gt)
-            assert solver.dcf_ev(v, **kw)["ev"] == pytest.approx(MARKET_EV, abs=0.01)   # ROIC_T = this WACC
+            kw = dict(GOLDEN, wacc=wv, terminal_growth=gt, cap_years=10, historical_roic=roic)
+            assert solver.dcf_ev(v, **kw)["ev"] == pytest.approx(MARKET_EV, abs=0.01)
 
 
-def test_roic_not_above_terminal_growth_errors(run):
-    a, w, _ = run
-    for roic in (0.025, 0.02):
-        with pytest.raises(SolveError, match="ROIC"):
-            solver.dcf_ev(0.05, **GOLDEN, terminal_roic=roic)
-        a2 = dataclasses.replace(a, terminal_roic=b3.build(make_fund(), terminal_roic=roic).terminal_roic)
-        with pytest.raises(SolveError, match="Terminal ROIC .* not above terminal growth"):
-            solver.solve(a2, w)
+# ---------------------------------------------------------------- implied years at historical growth
+HIST = (50000 / 30000) ** 0.2 - 1
+
+
+def test_implied_years_computable(run):
+    _, _, s = run
+    n = s.implied_years_at_hist
+    assert n == pytest.approx(7.31, abs=0.01)
+    assert "7.3 years" in s.implied_years_note and "10.8%" in s.implied_years_note
+    lo, hi = int(n), int(n) + 1
+    ev_lo = solver.dcf_ev(HIST, **dict(GOLDEN, horizon=lo))["ev"]
+    ev_hi = solver.dcf_ev(HIST, **dict(GOLDEN, horizon=hi))["ev"]
+    assert ev_lo < MARKET_EV <= ev_hi
+    ev_interp = ev_lo + (n - lo) * (ev_hi - ev_lo)
+    assert ev_interp == pytest.approx(MARKET_EV, rel=0.005)
+    assert ev_hi / ev_lo - 1 < 0.07                       # adjacent integer horizons are close: interpolation is fine
+    # target exactly EV(4) -> 4 years
+    ev4 = solver.dcf_ev(HIST, **dict(GOLDEN, horizon=4))["ev"]
+    assert solver.implied_years(ev4, HIST, **GOLDEN)[0] == pytest.approx(4.0, abs=1e-9)
+    # n = 0: CV on NOPAT_0 (1 + g_T), no explicit years
+    nopat0 = GOLDEN["base_revenue"] * GOLDEN["ebit_margin"] * (1 - GOLDEN["tax_rate"])
+    ev0 = solver.dcf_ev(HIST, **dict(GOLDEN, horizon=0))
+    assert ev0["ev"] == pytest.approx(nopat0 * 1.025 / GOLDEN["wacc"], rel=1e-12) and ev0["rows"] == []
+
+
+def test_implied_years_cap_lowers_years():
+    a10 = b3.build(make_fund(), cap_years=10)
+    fund = make_fund()
+    w = b4.compute(fund, make_market(beta_u=BETA_U), a10.tax_rate.value)
+    s10 = solver.solve(a10, w)
+    assert s10.implied_years_at_hist == pytest.approx(6.34, abs=0.01)
+
+
+def test_implied_years_price_covered_without_growth():
+    assert solver.implied_years(100000, HIST, **GOLDEN) == (0.0, "price covered without growth")
+
+
+def test_implied_years_beyond_60():
+    assert solver.implied_years(1e8, 0.01, **GOLDEN) == (None, "> 60 years")
+    assert solver.implied_years(MARKET_EV, -0.05, **GOLDEN) == (None, "> 60 years")   # shrinking: never reached
+
+
+def test_implied_years_hist_na():
+    fund = make_fund(rev5=None)
+    a = b3.build(fund)
+    w = b4.compute(fund, make_market(beta_u=BETA_U), a.tax_rate.value)
+    s = solver.solve(a, w)
+    assert s.implied_years_at_hist is None and s.implied_years_note == "historical growth n/a"

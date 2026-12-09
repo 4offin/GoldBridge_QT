@@ -72,6 +72,15 @@ interest: InterestExpense, InterestExpenseNonoperating, InterestExpenseDebt.
           extracted when reported, otherwise left out of annual["interest"] (note, no stop).
           AAPL has no interest-expense concept after FY2023 -> MissingDataError('interest', FY2026).
 diluted shares: WeightedAverageNumberOfDilutedSharesOutstanding
+equity (optional, for historical ROIC in B3/B5): StockholdersEquity,
+          StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest — instant at each
+          FY end, forms {10-K, 10-K/A}, same restatement/conflict rules. Never a stop: a year with no
+          equity concept is left out of annual["equity"] (key absent if no year) and a note
+          "equity FY{y} not reported (historical ROIC will be n/a)" is added.
+
+Annual cash / st_investments: annual["cash"] and annual["st_investments"] (each FY end) are the
+very same DataPoints used in the NWC of that year (st_investments missing -> zero point noted
+"not reported -> 0"), exposed for the historical ROIC invested capital.
 
 Debt (sum of components, never double counting) — evaluated per date
 --------------------------------------------------------------------
@@ -170,6 +179,10 @@ CHAINS: dict[str, list[str]] = {
         "AvailableForSaleSecuritiesDebtMaturitiesWithinOneYearFairValue",
     ],
     "diluted_shares": ["WeightedAverageNumberOfDilutedSharesOutstanding"],
+    "equity": [
+        "StockholdersEquity",
+        "StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest",
+    ],
 }
 FLOW_ITEMS = ["revenue", "ebit", "pretax", "tax", "da", "capex", "interest"]
 
@@ -487,7 +500,8 @@ def extract(facts: dict, company: models.CompanyInfo, averaging_years: int = 3,
     ends = ends[:n_years]
     fy_of = {e: _fy_label(e) for e in ends}
 
-    annual: dict[str, dict[int, models.DataPoint]] = {k: {} for k in FLOW_ITEMS + ["nwc", "debt"]}
+    annual: dict[str, dict[int, models.DataPoint]] = {k: {} for k in FLOW_ITEMS + ["nwc", "debt", "cash", "st_investments"]}
+    equity: dict[int, models.DataPoint] = {}
     components: dict[str, list[models.DataPoint]] = {}
 
     for e in ends:  # newest first, so an error names the latest missing year
@@ -530,7 +544,17 @@ def extract(facts: dict, company: models.CompanyInfo, averaging_years: int = 3,
             url=facts_url, retrieved_at=retrieved_at, concept="NWC", period_end=e)
         annual["nwc"][fy] = models.DataPoint("nwc", nwc_val, "$mm", nwc_src, fy)
         components[f"nwc_FY{fy}"] = [ca, cash, sti, cl] + current_debt
+        annual["cash"][fy] = cash
+        annual["st_investments"][fy] = sti
 
+        eq = ctx.chain("equity", CHAINS["equity"], e, ANNUAL_FORMS, "instant", fy)
+        if eq is not None:
+            equity[fy] = eq
+        else:
+            ctx.notes.append(f"equity FY{fy} not reported (historical ROIC will be n/a)")
+
+    if equity:
+        annual["equity"] = equity
     fiscal_years = sorted(fy_of.values())
 
     # ---------- revenue 5 years before the latest FY ----------

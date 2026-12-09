@@ -7,19 +7,22 @@ Level:     1 Code (formatting and formulas, one right answer; no LLM).
 Inputs:    RunResult (models.py) — fundamentals (B2), market inputs (T2–T4), assumptions (B3),
            WACC (B4), solve result (B5), flags.
 Outputs:   .xlsx at `path` with sheets
-             1 "Reverse DCF"  sections 1 Market · 2 Historicals + averages · 3 WACC · 4 Terminal period
-                              (growth, ROIC on new capital, reinvestment rate) ·
-                              5 Implied growth (the answer) · 6 Forecast · 7 Check. Flags under the title.
+             1 "Reverse DCF"  sections 1 Market · 2 Historicals + averages (incl. yearly ROIC) · 3 WACC ·
+                              4 Terminal period (growth, historical ROIC, CAP years, K, NOPAT_{H+1}, McKinsey CV) ·
+                              5 Implied growth (the answer) + years of historical growth priced in ·
+                              6 Forecast · 7 Check. Flags under the title.
              2 "Sensitivity"  WACC × terminal-growth grid and horizon table (B5 values, not formulas).
              3 "Sources"      one row per DataPoint used + Conflicts table (both sides with filings).
              4 "Run log"      run id, timestamps, tool version, inputs, retrievals, flags.
            Colours: yellow fill = analyst-adjustable input; blue font = sourced number or solver result;
            black = formula. Arial everywhere. Every hard-coded sourced number has a short Source text.
            Workbook defined names point to the key cells (ImpliedGrowth, Difference, WACC, TVShare,
-           TerminalROIC, ReinvestmentRate, NOPATTerminal, …).
-Terminal:  Damodaran (user decision 2026-12-09): NOPAT_{H+1} = NOPAT_H × (1 + g_T); reinvestment rate =
-           g_T / ROIC_T; TV = NOPAT_{H+1} × (1 − reinvestment rate) / (WACC − g_T). ROIC_T cell is the formula
-           =WACC (default, note "default = WACC") or the analyst value (yellow, blue, with source).
+           HistoricalROIC, CAPYears, InvestmentRateK, NOPATTerminal, CAPValue, TerminalValue, ImpliedYears, …).
+Terminal:  McKinsey continuing value (user decision): NOPAT_{H+1} = NOPAT_H × (1 + g_T); K = g_T / ROIC;
+           CV = NOPAT_{H+1}/WACC + K × NOPAT_{H+1} × N × (ROIC − WACC) / (WACC × (1 + WACC)), N = CAP years
+           (yellow input), ROIC = historical ROIC from B3 (blue value; "n/a" → K = 0, CV = NOPAT_{H+1}/WACC).
+           Section 2 shows the yearly ROIC as formulas: EBIT × (1 − tax used) / average invested capital
+           (blue values, IC = equity + debt − cash − ST investments at FY ends, SEC XBRL).
 Rules:     - An assumption that is not the plain average of the years shown (analyst override, tax-rate
              clamp, or any other difference) is written as the USED value (blue) with a comment saying
              why; otherwise the "used" cell is an AVERAGE formula. The workbook therefore always uses
@@ -186,7 +189,7 @@ def all_datapoints(run: RunResult) -> list[tuple[str, DataPoint]]:
         out.append(("Market inputs", dp))
     if run.wacc.interest is not None and not any(dp is run.wacc.interest for _, dp in out):
         out.append(("WACC: interest", run.wacc.interest))
-    extra = [a.terminal_roic] if a.terminal_roic is not None else []
+    extra = [a.historical_roic] if a.historical_roic is not None else []
     for dp in (a.base_revenue, a.ebit_margin, a.tax_rate, a.da_pct, a.capex_pct, a.nwc_pct, a.terminal_growth, *extra):
         if any(dp is x for _, x in out):
             continue
@@ -365,6 +368,9 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
         names[nm] = cell
         r += 1
 
+    _roic_rows(ws, put, src, f, a, years, yc, rows, used, r)
+    r += 2 if "roic" in a.yearly_ratios else 1
+
     rev5 = f.revenue_5y_ago
     rev5_r = None
     if rev5 is not None and rev5.value:
@@ -457,21 +463,47 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     put(f"C{r}", f'=IF({gt_r}>={wacc_r},"Error: must be below WACC",IF({gt_r}>{rf_r},"Above risk-free rate: too high","OK"))', BOLD)
     src(r, "rule of thumb: terminal growth should not exceed the risk-free rate")
     r += 1
-    put(f"A{r}", "Return on new capital in terminal period (ROIC)")
-    if a.terminal_roic is None:
-        put(f"C{r}", f"={wacc_r}", FONT, PCT, border=BOX)
-        src(r, "default = WACC: growth after year " f"{h} creates no value (TV = NOPAT next year / WACC)")
+    put(f"A{r}", "Historical ROIC (avg of yearly ROIC, section 2)")
+    roic_dp = a.historical_roic
+    if roic_dp is not None:
+        put(f"C{r}", roic_dp.value, BLUE, PCT, border=BOX,
+            comment=f"{roic_dp.source.description}. Computed by B3 with the tax rate used by the model.")
+        src(r, "derived from SEC XBRL (equity, debt, cash)"
+               + (" — ≤ 0: treated as n/a, no CAP term" if roic_dp.value <= 0 else ""))
     else:
-        put(f"C{r}", a.terminal_roic.value, BLUE, PCT, YELLOW, BOX)
-        src(r, f"{a.terminal_roic.source.source}: {a.terminal_roic.source.description}")
-    roic_r = f"C{r}"; names["TerminalROIC"] = roic_r; r += 1
-    put(f"A{r}", "Reinvestment rate = terminal growth / ROIC")
-    put(f"C{r}", f"={gt_r}/{roic_r}", FONT, PCT, border=BOX)
-    src(r, "Damodaran: share of NOPAT reinvested to grow at the terminal rate")
-    rr_r = f"C{r}"; names["ReinvestmentRate"] = rr_r; r += 1
-    put(f"A{r}", "ROIC check")
-    put(f"C{r}", f'=IF({roic_r}<={gt_r},"Error: ROIC must be above terminal growth","OK")', BOLD)
-    r += 2
+        reason = next((x for x in a.flags if x.startswith("Historical ROIC n/a")), "Historical ROIC n/a")
+        put(f"C{r}", "n/a", SUB, border=BOX)
+        src(r, reason)
+    roic_r = f"C{r}"; names["HistoricalROIC"] = roic_r; r += 1
+    put(f"A{r}", "Competitive advantage period (CAP), years")
+    put(f"C{r}", a.cap_years, BLUE, "0", YELLOW, BOX)
+    forced = next((x for x in a.flags if x.startswith("Competitive advantage period set to 0")), "")
+    src(r, "analyst input (0–20 years): years the company keeps earning the historical ROIC on new capital; "
+           "0 = returns fall to WACC after year " f"{h}" + (f" — {forced}" if forced else ""))
+    cap_r = f"C{r}"; names["CAPYears"] = cap_r; r += 1
+    put(f"A{r}", "K = terminal growth / ROIC (investment rate)")
+    if roic_dp is not None:
+        put(f"C{r}", f"=IF({roic_r}<=0,0,{gt_r}/{roic_r})", FONT, PCT, border=BOX)
+        src(r, "McKinsey: share of NOPAT reinvested during the CAP (0 if ROIC ≤ 0)")
+    else:
+        put(f"C{r}", 0, FONT, PCT, border=BOX)
+        src(r, "historical ROIC n/a → 0 (no CAP term)")
+    k_r = f"C{r}"; names["InvestmentRateK"] = k_r; r += 1
+    nopt_row = r
+    put(f"A{r}", f"NOPAT FY{a.base_year + h + 1} = NOPAT FY{a.base_year + h} × (1 + terminal growth)")
+    nopt_r = f"C{r}"; names["NOPATTerminal"] = nopt_r; r += 1
+    put(f"A{r}", "CAP term = K × NOPAT × N × (ROIC − WACC) / (WACC × (1 + WACC))")
+    if roic_dp is not None:
+        put(f"C{r}", f"={k_r}*{nopt_r}*{cap_r}*({roic_r}-{wacc_r})/({wacc_r}*(1+{wacc_r}))", FONT, USD, border=BOX)
+        src(r, "value of growth during the CAP (negative if ROIC < WACC)")
+    else:
+        put(f"C{r}", 0, FONT, USD, border=BOX)
+        src(r, "historical ROIC n/a → no CAP term")
+    capv_r = f"C{r}"; names["CAPValue"] = capv_r; r += 1
+    put(f"A{r}", f"Continuing value at end of FY{a.base_year + h} = NOPAT / WACC + CAP term", BOLD)
+    put(f"C{r}", f"={nopt_r}/{wacc_r}+{capv_r}", BOLD, USD, border=BOX)
+    src(r, "McKinsey (Koller et al., Valuation); CAP = 0 → NOPAT / WACC")
+    tv_r = f"C{r}"; names["TerminalValue"] = tv_r; r += 2
 
     # ---- 5 Answer (cells referenced before they are known → reserve rows)
     section(r, "5  Implied revenue growth (the answer)")
@@ -494,7 +526,18 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
         put(f"C{r}", f"={g_r}-{hist_r}", BOLD, PCT, border=BOX)
     else:
         put(f"C{r}", "n/a", SUB, border=BOX)
-    names["Gap"] = f"C{r}"; r += 2
+    names["Gap"] = f"C{r}"; r += 1
+    put(f"A{r}", "Years of historical growth priced in")
+    if sr.implied_years_at_hist is not None:
+        put(f"C{r}", sr.implied_years_at_hist, BLUE_BOLD, "0.0", RESULT, BOX,
+            comment="solved by the tool, B5; Mauboussin market-implied growth duration: years of revenue growth "
+                    "at the historical 5-year CAGR (then the same terminal rule) for DCF EV = market EV; "
+                    "integer horizons 0–60, linear interpolation.")
+        src(r, f"B5 solver (Mauboussin): {sr.implied_years_note}")
+    else:
+        put(f"C{r}", sr.implied_years_note or "n/a", SUB, border=BOX)
+        src(r, "B5 solver (Mauboussin market-implied growth duration): not computable")
+    names["ImpliedYears"] = f"C{r}"; r += 2
 
     # ---- 6 Forecast
     section(r, "6  Forecast", source_header=False)
@@ -546,13 +589,9 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     put(f"A{r}", f"Sum of PV of FCFF, years 1–{h}")
     put(f"C{r}", f"=SUM({fc[1]}{R['pv']}:{last}{R['pv']})", FONT, USD, border=BOX)
     spv_r = f"C{r}"; names["SumPV"] = spv_r; r += 1
-    put(f"A{r}", f"NOPAT FY{base_fy + h + 1} = NOPAT FY{base_fy + h} × (1 + terminal growth)")
-    put(f"C{r}", f"={last}{R['nopat']}*(1+{gt_r})", FONT, USD, border=BOX)
-    nopt_r = f"C{r}"; names["NOPATTerminal"] = nopt_r; r += 1
-    put(f"A{r}", f"Terminal value at end of FY{base_fy + h} = NOPAT × (1 − reinvestment rate) / (WACC − g)")
-    put(f"C{r}", f"={nopt_r}*(1-{rr_r})/({wacc_r}-{gt_r})", FONT, USD, border=BOX)
-    tv_r = f"C{r}"; names["TerminalValue"] = tv_r; r += 1
-    put(f"A{r}", "PV of terminal value")
+    put(nopt_r, f"={last}{R['nopat']}*(1+{gt_r})", FONT, USD, border=BOX)
+    src(nopt_row, "formula (forecast section 6)")
+    put(f"A{r}", "PV of continuing value (section 4) × discount factor of the last forecast year")
     put(f"C{r}", f"={tv_r}*{last}{R['df']}", FONT, USD, border=BOX)
     pvtv_r = f"C{r}"; names["PVTerminalValue"] = pvtv_r; r += 1
     put(f"A{r}", "DCF enterprise value", BOLD)
@@ -583,6 +622,47 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     ws.column_dimensions[src_c].width = max(ws.column_dimensions[src_c].width or 13, 13)
 
 
+def _invested_capital(f, fy: int) -> Optional[float]:
+    """IC at FY end = equity + debt − cash − ST investments (missing ST investments → 0), as in B3."""
+    vals = []
+    for item in ("equity", "debt", "cash"):
+        dp = f.annual.get(item, {}).get(fy)
+        if dp is None:
+            return None
+        vals.append(dp.value)
+    sti = f.annual.get("st_investments", {}).get(fy)
+    return vals[0] + vals[1] - vals[2] - (sti.value if sti is not None else 0.0)
+
+
+def _roic_rows(ws, put, src, f, a, years, yc, rows, used, r) -> None:
+    """Section 2: average invested capital (values) and yearly ROIC (formulas) — or one 'n/a' row."""
+    yearly = a.yearly_ratios.get("roic")
+    if not yearly:
+        put(f"A{r}", "ROIC = NOPAT / average invested capital")
+        for c in yc:
+            put(f"{c}{r}", "n/a", SUB, border=BOX)
+        src(r, next((x for x in a.flags if x.startswith("Historical ROIC n/a")), "Historical ROIC n/a"))
+        return
+    put(f"A{r}", "Average invested capital (IC prior FY + IC FY) / 2; IC = equity + debt − cash − ST inv.")
+    for c, fy in zip(yc, years):
+        ic0, ic1 = _invested_capital(f, fy - 1), _invested_capital(f, fy)
+        if ic0 is None or ic1 is None:
+            put(f"{c}{r}", "n/a", SUB, border=BOX)
+        else:
+            put(f"{c}{r}", (ic0 + ic1) / 2, BLUE, USD, border=BOX)
+    src(r, "derived from SEC XBRL (equity, debt, cash, ST investments at FY ends; see Sources)")
+    ic_r = r
+    r += 1
+    tax = "$" + used["tax_rate"].rstrip("0123456789") + "$" + used["tax_rate"][len(used["tax_rate"].rstrip("0123456789")):]
+    put(f"A{r}", "ROIC = EBIT × (1 − tax used) / average invested capital")
+    for c, fy in zip(yc, years):
+        if fy in yearly and isinstance(ws[f"{c}{ic_r}"].value, (int, float)):
+            put(f"{c}{r}", f"={c}{rows['ebit']}*(1-{tax})/{c}{ic_r}", FONT, PCT, border=BOX)
+        else:
+            put(f"{c}{r}", "n/a", SUB, border=BOX)
+    src(r, "formula; average = historical ROIC used in section 4")
+
+
 # ---------------------------------------------------------------- sheet 2: sensitivity
 def _sensitivity_sheet(ws, run: RunResult) -> None:
     ws.sheet_view.showGridLines = False
@@ -591,9 +671,10 @@ def _sensitivity_sheet(ws, run: RunResult) -> None:
     sr, a = run.solve, run.assumptions
     put("A1", "Sensitivity of the implied revenue growth", TITLE)
     put("A2", "Values computed by the tool (B5) with the same model as sheet 'Reverse DCF' (bisection solve for each cell); "
-              "they are values, not live formulas. 'n/a' = terminal growth ≥ WACC (or ≥ terminal ROIC) or no solution in [−50%, 100%].", SUB)
-    roic_txt = ("Terminal ROIC = WACC of each row (default)." if a.terminal_roic is None
-                else f"Terminal ROIC = {a.terminal_roic.value:.2%} (analyst assumption) in every cell.")
+              "they are values, not live formulas. 'n/a' = terminal growth ≥ WACC or no solution in [−50%, 100%].", SUB)
+    roic_txt = (f"Continuing value: CAP {a.cap_years} years"
+                + (f", historical ROIC {a.historical_roic.value:.2%} fixed in every cell (WACC varies by row)."
+                   if a.historical_roic is not None and a.cap_years else " (CV = NOPAT / WACC of each row)."))
     put("A3", "Shaded cell = base case (the inputs on the model sheet). " + roic_txt, SUB)
 
     grid = sr.wacc_g_grid or {}
@@ -714,12 +795,16 @@ def _runlog_sheet(ws, run: RunResult) -> None:
         ("Valuation date (I2)", m.valuation_date.isoformat(), None),
         ("Share price (I3)", m.price.value, USD_SH), ("Averaging window, years (I4)", a.averaging_years, "0"),
         ("Horizon, years", a.horizon, "0"), ("Terminal growth (I5)", a.terminal_growth.value, PCT2),
-        ("Terminal ROIC", "= WACC (default)" if a.terminal_roic is None else a.terminal_roic.value,
-         None if a.terminal_roic is None else PCT2),
+        ("Historical ROIC (B3)", "n/a" if a.historical_roic is None else a.historical_roic.value,
+         None if a.historical_roic is None else PCT2),
+        ("Competitive advantage period, years", a.cap_years, "0"),
         ("Industry (I6)", f"{m.industry} ({m.industry_firms} firms)", None),
         ("Risk-free rate (I8)", m.rf.value, PCT2), ("Equity risk premium (I8)", m.erp.value, PCT2),
         ("Unlevered beta (I8)", m.unlevered_beta.value, BETA_FMT),
         ("Implied growth (B5)", run.solve.implied_growth, PCT2), ("Solver iterations", run.solve.iterations, "0"),
+        ("Years of historical growth priced in (B5)",
+         run.solve.implied_years_note if run.solve.implied_years_at_hist is None else run.solve.implied_years_at_hist,
+         None if run.solve.implied_years_at_hist is None else "0.0"),
         ("WACC (B4)", run.wacc.wacc, PCT2),
     ]
     overrides = [(n, dp) for n, dp in [("ebit_margin", a.ebit_margin), ("tax_rate", a.tax_rate), ("da_pct", a.da_pct),

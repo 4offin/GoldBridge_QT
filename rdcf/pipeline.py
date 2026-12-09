@@ -53,7 +53,7 @@ class Choices:
     erp: Optional[float] = None
     unlevered_beta: Optional[float] = None
     terminal_growth: float = config.DEFAULT_TERMINAL_GROWTH
-    terminal_roic: Optional[float] = None      # None = WACC (Damodaran default)
+    cap_years: int = 0                         # years the company keeps its historical ROIC (McKinsey CV); 0 = none
     ratio_overrides: dict[str, float] = field(default_factory=dict)
 
 
@@ -154,7 +154,7 @@ def run(prep: Prepared, choices: Choices, output_dir: Path = config.OUTPUT_DIR,
 
     a = B3.build(fund, averaging_years=prep.averaging_years, terminal_growth=choices.terminal_growth,
                  overrides=choices.ratio_overrides or None,
-                 terminal_roic=choices.terminal_roic)                       # B3
+                 cap_years=choices.cap_years)                               # B3
     w = B4.compute(fund, market, a.tax_rate.value)                         # B4
     s = B5.solve(a, w)                                                     # B5
 

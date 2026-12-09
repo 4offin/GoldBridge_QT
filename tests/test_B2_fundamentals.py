@@ -389,3 +389,70 @@ def test_synthetic_missing_shares_stops():
     with pytest.raises(models.MissingDataError) as ei:
         b2.extract(f, _co())
     assert ei.value.item == "diluted_shares"
+
+
+# ---------------------------------------------------------------- annual cash / st_investments / equity
+def _raw_instant(f: dict, concept: str, end: str) -> float:
+    """Latest-filed 10-K/10-K/A instant value of `concept` at `end` from the raw fixture ($mm)."""
+    L = [x for x in f["facts"]["us-gaap"][concept]["units"]["USD"]
+         if x.get("end") == end and not x.get("start") and x.get("form") in ("10-K", "10-K/A")]
+    assert L, (concept, end)
+    L.sort(key=lambda x: (x.get("filed", ""), x.get("accn", "")), reverse=True)
+    return L[0]["val"] / 1e6
+
+
+@pytest.mark.parametrize("ticker", sorted(EXPECTED_OK))
+def test_real_company_annual_equity_cash_sti(ticker):
+    f = _facts(ticker)
+    r = b2.extract(f, _company(ticker, f["cik"]), 3, URL, RET)
+    fy = r.fiscal_years[-1]
+    assert set(r.annual["equity"]) == set(r.fiscal_years)
+    for y, dp in r.annual["equity"].items():
+        assert dp.value > 0
+        s = dp.source
+        assert s.source == "SEC XBRL" and s.form in ("10-K", "10-K/A") and s.accession and not s.period_start
+    eq = r.annual["equity"][fy]
+    assert eq.source.concept == "us-gaap:StockholdersEquity"
+    assert eq.value == pytest.approx(_raw_instant(f, "StockholdersEquity", eq.source.period_end))
+    for item in ("cash", "st_investments"):
+        assert set(r.annual[item]) == set(r.fiscal_years), item
+    # same DataPoints as used in NWC
+    for y in r.fiscal_years:
+        nwc = r.components[f"nwc_FY{y}"]
+        assert r.annual["cash"][y] is nwc[1] and r.annual["st_investments"][y] is nwc[2]
+    assert r.annual["cash"][fy].value == pytest.approx(r.components[f"nwc_FY{fy}"][1].value)
+    assert not any("equity FY" in n for n in r.notes)
+
+
+def test_synthetic_annual_cash_sti_and_no_equity_note():
+    r = b2.extract(_synthetic(), _co(), 3, URL, RET)  # synthetic has no equity concept
+    assert "equity" not in r.annual
+    for y in r.fiscal_years:
+        assert f"equity FY{y} not reported (historical ROIC will be n/a)" in r.notes
+    assert r.annual["cash"][2024].value == pytest.approx(130.0)
+    assert r.annual["st_investments"][2024].value == pytest.approx(65.0)
+
+
+def test_synthetic_equity_partial_years_and_fallback_concept():
+    f = _synthetic()
+    g = f["facts"]["us-gaap"]
+    g["StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"] = {"units": {"USD": [
+        _fact(800e6, "2024-12-31", filed="2025-02-15", accn="0000000001-28-000001"),
+        _fact(700e6, "2023-12-31", filed="2024-02-15", accn="0000000001-27-000001")]}}
+    g["StockholdersEquity"] = {"units": {"USD": [
+        _fact(750e6, "2024-12-31", filed="2025-02-15", accn="0000000001-28-000001")]}}
+    r = b2.extract(f, _co())
+    assert set(r.annual["equity"]) == {2023, 2024}
+    assert r.annual["equity"][2024].value == pytest.approx(750.0)  # StockholdersEquity first
+    assert r.annual["equity"][2023].source.concept == \
+        "us-gaap:StockholdersEquityIncludingPortionAttributableToNoncontrollingInterest"
+    assert any("equity FY2022 not reported" in n for n in r.notes)
+    assert not any("equity FY2024" in n for n in r.notes)
+
+
+def test_synthetic_sti_missing_annual_zero_point():
+    f = _synthetic()
+    del f["facts"]["us-gaap"]["ShortTermInvestments"]
+    r = b2.extract(f, _co())
+    sti = r.annual["st_investments"][2024]
+    assert sti.value == 0 and sti.source.note == b2.NOT_REPORTED

@@ -5,8 +5,9 @@ reproduce the B5 SolveResult: Difference ≈ 0 ($1mm), WACC = WaccResult.wacc, T
 forecast = SolveResult.forecast. Failure criterion: any of these off, a formula pointing at an empty cell,
 a solver result hard-coded where a formula belongs, or a data point missing from the Sources sheet.
 Cases: normal (prototype numbers), analyst override (tax), clamped tax, missing data (no 5y-ago revenue,
-no ST investments), analyst terminal ROIC (Damodaran terminal value, user decision 2026-12-09).
-Terminal value: TV = NOPAT_{H+1} × (1 − g_T / ROIC_T) / (WACC − g_T); ROIC_T = WACC by default.
+no ST investments), CAP years 10, historical ROIC n/a.
+Terminal value (McKinsey): CV = NOPAT_{H+1}/WACC + K × NOPAT_{H+1} × N × (ROIC − WACC)/(WACC(1+WACC)), K = g_T/ROIC;
+CAP 0 → CV = NOPAT_{H+1}/WACC.
 """
 from __future__ import annotations
 
@@ -93,7 +94,7 @@ def test_no_python_result_hardcoded(base):
     run, wb, ws, n, ev = base
     for nm in ["MarketCap", "Cash", "BetaLevered", "CostOfEquity", "KdPretax", "WACC", "EbitMargin", "TaxRate",
                "DaPct", "CapexPct", "NwcPct", "HistCAGR", "Gap", "SumPV", "TerminalValue", "PVTerminalValue",
-               "DCF_EV", "MarketEV", "Difference", "TVShare", "TerminalROIC", "ReinvestmentRate", "NOPATTerminal"]:
+               "DCF_EV", "MarketEV", "Difference", "TVShare", "InvestmentRateK", "NOPATTerminal", "CAPValue"]:
         v = ws[n[nm]].value
         assert isinstance(v, str) and v.startswith("="), f"{nm} at {n[nm]} should be a formula, got {v!r}"
     s, w = run.solve, run.wacc
@@ -196,38 +197,78 @@ def test_missing_optional_data_marked_na(tmp_path):
     assert any("n/a" in t and "historical" in t for t in text)
 
 
-def test_terminal_section_default_roic_is_wacc(base):
+def _row_text(ws, row):
+    return " ".join(str(c.value) for c in ws[row] if isinstance(c.value, str))
+
+
+def test_terminal_section_cap0(base):
     run, wb, ws, n, ev = base
-    assert run.assumptions.terminal_roic is None
-    roic = ws[n["TerminalROIC"]]
-    assert roic.value == f"={n['WACC']}"
-    src_text = " ".join(str(c.value) for c in ws[roic.row] if isinstance(c.value, str))
-    assert "default = WACC" in src_text
-    assert ev.value(n["TerminalROIC"]) == pytest.approx(run.wacc.wacc, rel=1e-12)
-    g_t = run.assumptions.terminal_growth.value
-    assert ev.value(n["ReinvestmentRate"]) == pytest.approx(g_t / run.wacc.wacc, rel=1e-12)
+    a = run.assumptions
+    assert a.cap_years == 0 and "TerminalROIC" not in n and "ReinvestmentRate" not in n
+    roic = ws[n["HistoricalROIC"]]
+    assert roic.value == pytest.approx(a.historical_roic.value) and roic.font.color.rgb == "000000FF"
+    assert "derived from SEC XBRL (equity, debt, cash)" in _row_text(ws, roic.row)
+    cap = ws[n["CAPYears"]]
+    assert cap.value == 0 and cap.fill.fgColor.rgb == "00FFFF00"
+    g_t = a.terminal_growth.value
+    assert ev.value(n["InvestmentRateK"]) == pytest.approx(g_t / a.historical_roic.value, rel=1e-12)
     nopat_t = run.solve.forecast[-1].nopat * (1 + g_t)
     assert ev.value(n["NOPATTerminal"]) == pytest.approx(nopat_t, rel=1e-12)
-    assert ev.value(n["TerminalValue"]) == pytest.approx(nopat_t / run.wacc.wacc, rel=1e-9)   # ROIC = WACC
+    assert ev.value(n["CAPValue"]) == 0
+    assert ev.value(n["TerminalValue"]) == pytest.approx(nopat_t / run.wacc.wacc, rel=1e-12)
+    # yearly ROIC row: formulas reproduce B3
+    yearly = a.yearly_ratios["roic"]
+    hits = [c for row in ws.iter_rows() for c in row
+            if isinstance(c.value, str) and c.value.startswith("=") and "(1-$" in c.value and "/" in c.value
+            and ws[f"A{c.row}"].value.startswith("ROIC")]
+    assert len(hits) == 3
+    for c, fy in zip(hits, sorted(yearly)):
+        assert ev.value(c.coordinate) == pytest.approx(yearly[fy], rel=1e-12)
+    assert sum(ev.value(c.coordinate) for c in hits) / 3 == pytest.approx(a.historical_roic.value, rel=1e-12)
 
 
-def test_analyst_terminal_roic_balances(tmp_path):
-    run = make_run(terminal_roic=0.20)
-    assert run.assumptions.terminal_roic.value == 0.20
+def test_implied_years_cell(base):
+    run, wb, ws, n, ev = base
+    c = ws[n["ImpliedYears"]]
+    assert run.solve.implied_years_at_hist is not None
+    assert c.value == pytest.approx(run.solve.implied_years_at_hist, rel=1e-14)
+    assert c.font.color.rgb == "000000FF"
+    assert c.comment is not None and "solved by the tool, B5; Mauboussin market-implied growth duration" in c.comment.text
+
+
+def test_implied_years_note_when_na(tmp_path):
+    run = make_run(with_rev5=False)
     wb, ws, n = _open(run, tmp_path)
-    cell = ws[n["TerminalROIC"]]
-    assert cell.value == 0.20
-    assert cell.fill.fgColor.rgb == "00FFFF00" and cell.font.color.rgb == "000000FF"
-    src_text = " ".join(str(c.value) for c in ws[cell.row] if isinstance(c.value, str))
-    assert "analyst assumption" in src_text
+    assert ws[n["ImpliedYears"]].value == "historical growth n/a"
+
+
+def test_cap10_balances(tmp_path):
+    run = make_run(cap_years=10)
+    assert run.assumptions.cap_years == 10 and run.solve.cap_value > 0
+    wb, ws, n = _open(run, tmp_path)
     ev = Evaluator(ws)
+    assert ws[n["CAPYears"]].value == 10
     assert abs(ev.value(n["Difference"])) < 1.0
-    assert ev.value(n["ReinvestmentRate"]) == pytest.approx(0.025 / 0.20, rel=1e-12)
+    assert ev.value(n["CAPValue"]) == pytest.approx(run.solve.cap_value, rel=1e-9)
     assert ev.value(n["TerminalValue"]) == pytest.approx(run.solve.terminal_value, rel=1e-9)
     assert ev.value(n["TVShare"]) == pytest.approx(run.solve.tv_share, rel=1e-9)
+    assert ev.value(n["NOPATTerminal"]) == pytest.approx(run.solve.nopat_terminal, rel=1e-12)
+    assert ws[n["ImpliedGrowth"]].value == pytest.approx(run.solve.implied_growth)
     for row in ws.iter_rows():                      # all formulas still inside the evaluator subset
         for c in row:
             if isinstance(c.value, str) and c.value.startswith("="):
                 ev.value(c.coordinate)
-    assert any(dp is run.assumptions.terminal_roic for _, dp in all_datapoints(run))
-    assert 0.20 in [c.value for row in wb["Sources"].iter_rows() for c in row]
+    assert any(dp is run.assumptions.historical_roic for _, dp in all_datapoints(run))
+
+
+def test_historical_roic_na(tmp_path):
+    run = make_run(with_equity=False, cap_years=5)
+    assert run.assumptions.historical_roic is None and run.assumptions.cap_years == 0
+    wb, ws, n = _open(run, tmp_path)
+    assert ws[n["HistoricalROIC"]].value == "n/a"
+    assert "Historical ROIC n/a (equity FY2022 not reported)" in _row_text(ws, ws[n["HistoricalROIC"]].row)
+    assert ws[n["InvestmentRateK"]].value == 0 and ws[n["CAPYears"]].value == 0
+    ev = Evaluator(ws)
+    assert abs(ev.value(n["Difference"])) < 1.0
+    text = [c.value for row in ws.iter_rows() for c in row if isinstance(c.value, str)]
+    assert any("Competitive advantage period set to 0 years (requested 5)" in t for t in text)

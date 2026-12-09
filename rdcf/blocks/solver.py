@@ -1,23 +1,26 @@
 """B5 — DCF model and reverse solve for implied revenue growth.
 
-Purpose:   FCFF DCF (end-of-year discounting, Damodaran value-driver terminal value) and a bisection solve for the
-           constant revenue growth g over the horizon that makes DCF EV equal to market EV
-           (market cap + debt − cash). Also builds the WACC × terminal-growth grid and the horizon grid.
+Purpose:   FCFF DCF (end-of-year discounting, McKinsey continuing value with a competitive advantage period)
+           and a bisection solve for the constant revenue growth g over the horizon that makes DCF EV equal to
+           market EV (market cap + debt − cash). Also builds the WACC × terminal-growth grid, the horizon grid and
+           the market-implied years of growth at the historical CAGR (Mauboussin).
 Level:     1 Code (deterministic math, one right answer; no LLM).
-Inputs:    Assumptions (B3), WaccResult (B4).
-Outputs:   SolveResult (implied g, forecast rows, EV bridge, TV share, grids, iterations, flags).
+Inputs:    Assumptions (B3, incl. historical_roic and cap_years), WaccResult (B4).
+Outputs:   SolveResult (implied g, forecast rows, EV bridge, TV share, NOPAT_{H+1}, CAP term, grids,
+           implied years at historical growth + note, iterations, flags).
 Model:     Rev_t = Rev_{t−1}(1+g); EBIT = Rev×m; NOPAT = EBIT(1−t); DA = Rev×da; Capex = Rev×capex;
            ΔNWC = (Rev_t − Rev_{t−1})×nwc; FCFF = NOPAT + DA − Capex − ΔNWC; DF_t = 1/(1+WACC)^t;
-           Terminal (Damodaran, user decision 2026-12-09): NOPAT_{H+1} = NOPAT_H(1+g_T);
-           reinvestment rate = g_T/ROIC_T, ROIC_T = Assumptions.terminal_roic or WACC if None;
-           TV = NOPAT_{H+1}(1 − g_T/ROIC_T)/(WACC−g_T) (= NOPAT_{H+1}/WACC when ROIC_T = WACC);
-           EV = Σ PV(FCFF) + TV×DF_H.
+           Terminal (McKinsey, user decision): NOPAT_{H+1} = NOPAT_H(1+g_T); K = g_T/ROIC;
+           CV = NOPAT_{H+1}/WACC + K × NOPAT_{H+1} × N × (ROIC − WACC) / (WACC(1+WACC)),
+           N = cap_years, ROIC = historical ROIC; N = 0 or ROIC n/a / ≤ 0 → CV = NOPAT_{H+1}/WACC exactly.
+           EV = Σ PV(FCFF) + CV×DF_H. Horizon 0 → EV = CV built on NOPAT_0 = Rev_0 × m × (1 − t), DF = 1.
 Solve:     bisection on g ∈ [−0.5, 1.0]; stop when |DCF EV − target| < 0.01 ($mm) or 200 iterations.
+Implied years: g = hist CAGR fixed; EV(n) for n = 0..60; first n with EV(n) ≥ market EV, linear interpolation
+           between n−1 and n. hist n/a → None; EV(0) ≥ market EV → 0; no crossing → None "> 60 years".
 Failure:   - SolveError if terminal growth ≥ WACC (main solve).
-           - SolveError if terminal ROIC ≤ terminal growth (reinvestment rate would be ≥ 100%).
            - SolveError if DCF EV − target has no sign change on [−0.5, 1.0].
-           - Grid cells where g_T ≥ WACC, ROIC_T ≤ g_T or no bracket -> None (not an error). In the grids
-             ROIC_T follows each cell's WACC when no analyst ROIC is set.
+           - Grid cells where g_T ≥ WACC or no bracket -> None (not an error). Grids keep the same N and the
+             (fixed) historical ROIC; WACC varies per cell.
            - Flag if TV share > config.TV_SHARE_FLAG.
 Spec:      SPEC.md section "B5 model".
 """
@@ -36,6 +39,7 @@ MAX_ITER = 200
 WACC_STEPS = (-0.02, -0.01, 0.0, 0.01, 0.02)
 TERMINAL_GRID = (0.015, 0.020, 0.025, 0.030, 0.035)
 HORIZONS = (5, 7, 10, 15)
+MAX_YEARS = 60
 
 
 def dcf_ev(
@@ -51,25 +55,21 @@ def dcf_ev(
     terminal_growth: float,
     horizon: int = config.DEFAULT_HORIZON,
     base_year: Optional[int] = None,
-    terminal_roic: Optional[float] = None,
+    cap_years: int = 0,
+    historical_roic: Optional[float] = None,
 ) -> dict:
     """DCF EV for constant revenue growth g.
 
-    Returns {ev, sum_pv, tv, pv_tv, rows, nopat_terminal, reinvestment_rate, terminal_roic}.
-    terminal_roic None -> WACC.
+    Returns {ev, sum_pv, tv, pv_tv, rows, nopat_terminal, cap_value, investment_rate}.
+    The CAP term is 0 when cap_years = 0 or historical_roic is None / ≤ 0 (then tv = nopat_terminal / wacc).
     """
     if terminal_growth >= wacc:
         raise SolveError(f"[{COMPONENT_ID}] Terminal growth {terminal_growth:.2%} must be below WACC {wacc:.2%}.")
-    roic = wacc if terminal_roic is None else terminal_roic
-    if roic <= terminal_growth:
-        raise SolveError(
-            f"[{COMPONENT_ID}] Terminal ROIC {roic:.2%} must be above terminal growth {terminal_growth:.2%}: "
-            f"the terminal reinvestment rate g/ROIC would be ≥ 100%. Raise the terminal ROIC or lower the "
-            f"terminal growth (I5).")
     rows: list[ForecastRow] = []
     prev = base_revenue
     sum_pv = 0.0
-    nopat = df = 0.0
+    nopat = base_revenue * ebit_margin * (1 - tax_rate)
+    df = 1.0
     for t in range(1, horizon + 1):
         rev = prev * (1 + g)
         ebit = rev * ebit_margin
@@ -88,11 +88,21 @@ def dcf_ev(
         ))
         prev = rev
     nopat_terminal = nopat * (1 + terminal_growth)
-    reinvestment_rate = terminal_growth / roic
-    tv = nopat_terminal * (1 - reinvestment_rate) / (wacc - terminal_growth)
+    tv, cap_value, k = continuing_value(nopat_terminal, wacc, terminal_growth, cap_years, historical_roic)
     pv_tv = tv * df
     return {"ev": sum_pv + pv_tv, "sum_pv": sum_pv, "tv": tv, "pv_tv": pv_tv, "rows": rows,
-            "nopat_terminal": nopat_terminal, "reinvestment_rate": reinvestment_rate, "terminal_roic": roic}
+            "nopat_terminal": nopat_terminal, "cap_value": cap_value, "investment_rate": k}
+
+
+def continuing_value(nopat_terminal: float, wacc: float, terminal_growth: float, cap_years: int,
+                     roic: Optional[float]) -> tuple[float, float, float]:
+    """McKinsey CV. Returns (CV, CAP term, K). CAP term = K × NOPAT × N × (ROIC − WACC) / (WACC(1+WACC))."""
+    base = nopat_terminal / wacc
+    if not cap_years or roic is None or roic <= 0:
+        return base, 0.0, 0.0
+    k = terminal_growth / roic
+    cap = k * nopat_terminal * cap_years * (roic - wacc) / (wacc * (1 + wacc))
+    return base + cap, cap, k
 
 
 def solve_growth(target_ev: float, **model_kwargs) -> tuple[float, int]:
@@ -128,13 +138,13 @@ def _model_kwargs(a: Assumptions, wacc: float, terminal_growth: float, horizon: 
         base_revenue=a.base_revenue.value, ebit_margin=a.ebit_margin.value, tax_rate=a.tax_rate.value,
         da_pct=a.da_pct.value, capex_pct=a.capex_pct.value, nwc_pct=a.nwc_pct.value,
         wacc=wacc, terminal_growth=terminal_growth, horizon=horizon, base_year=a.base_year,
-        terminal_roic=None if a.terminal_roic is None else a.terminal_roic.value,
+        cap_years=a.cap_years,
+        historical_roic=None if a.historical_roic is None else a.historical_roic.value,
     )
 
 
 def _try_solve(target: float, kw: dict) -> Optional[float]:
-    roic = kw["wacc"] if kw.get("terminal_roic") is None else kw["terminal_roic"]
-    if kw["terminal_growth"] >= kw["wacc"] or roic <= kw["terminal_growth"]:
+    if kw["terminal_growth"] >= kw["wacc"]:
         return None
     try:
         return solve_growth(target, **kw)[0]
@@ -147,15 +157,10 @@ def solve(assumptions: Assumptions, wacc: WaccResult) -> SolveResult:
     g_t = a.terminal_growth.value
     if g_t >= wacc.wacc:
         raise SolveError(
-            f"[{COMPONENT_ID}] Terminal growth {g_t:.2%} is not below WACC {wacc.wacc:.2%}: the Gordon terminal "
-            f"value is undefined. Lower the terminal growth (I5). Out of scope for v1.")
-    if a.terminal_roic is not None and a.terminal_roic.value <= g_t:
-        raise SolveError(
-            f"[{COMPONENT_ID}] Terminal ROIC {a.terminal_roic.value:.2%} is not above terminal growth {g_t:.2%}: "
-            f"the terminal reinvestment rate g/ROIC would be ≥ 100%. Raise the terminal ROIC or lower the "
-            f"terminal growth (I5).")
+            f"[{COMPONENT_ID}] Terminal growth {g_t:.2%} is not below WACC {wacc.wacc:.2%}: the continuing value "
+            f"formula does not apply. Lower the terminal growth (I5). Out of scope for v1.")
     market_ev = wacc.market_cap + wacc.debt - wacc.cash
-    kw =_model_kwargs(a, wacc.wacc, g_t, a.horizon)
+    kw = _model_kwargs(a, wacc.wacc, g_t, a.horizon)
     g, iters = solve_growth(market_ev, **kw)
     res = dcf_ev(g, **kw)
     tv_share = res["pv_tv"] / res["ev"]
@@ -181,10 +186,37 @@ def solve(assumptions: Assumptions, wacc: WaccResult) -> SolveResult:
             horizon_grid.append({"horizon": h, "implied_growth": gh, "tv_share": r["pv_tv"] / r["ev"],
                                  "final_revenue": r["rows"][-1].revenue})
 
+    years, years_note = implied_years(market_ev, a.hist_cagr_5y, **_model_kwargs(a, wacc.wacc, g_t, 0))
+
     return SolveResult(
         implied_growth=g, dcf_ev=res["ev"], market_ev=market_ev, difference=res["ev"] - market_ev,
         sum_pv_fcff=res["sum_pv"], terminal_value=res["tv"], pv_terminal_value=res["pv_tv"],
         tv_share=tv_share, forecast=res["rows"],
         wacc_g_grid={"wacc": waccs, "g": list(TERMINAL_GRID), "values": grid_values},
         horizon_grid=horizon_grid, iterations=iters, flags=flags,
+        implied_years_at_hist=years, implied_years_note=years_note,
+        nopat_terminal=res["nopat_terminal"], cap_value=res["cap_value"],
     )
+
+
+def implied_years(target_ev: float, hist_growth: Optional[float], max_years: int = MAX_YEARS,
+                  **model_kwargs) -> tuple[Optional[float], str]:
+    """Market-implied years of growth at the historical CAGR (Mauboussin). Returns (years or None, note).
+
+    EV(n) = dcf_ev(hist_growth, horizon=n) for n = 0..max_years (same terminal rule after year n);
+    first n with EV(n) ≥ target → n − 1 + (target − EV(n−1)) / (EV(n) − EV(n−1)).
+    """
+    if hist_growth is None:
+        return None, "historical growth n/a"
+    kw = {k: v for k, v in model_kwargs.items() if k != "horizon"}
+    prev = dcf_ev(hist_growth, horizon=0, **kw)["ev"]
+    if prev >= target_ev:
+        return 0.0, "price covered without growth"
+    for n in range(1, max_years + 1):
+        ev = dcf_ev(hist_growth, horizon=n, **kw)["ev"]
+        if ev >= target_ev:
+            years = n - 1 + (target_ev - prev) / (ev - prev)
+            return years, (f"{years:.1f} years of revenue growth at the historical {hist_growth:.1%} per year "
+                           f"are priced in")
+        prev = ev
+    return None, f"> {max_years} years"
