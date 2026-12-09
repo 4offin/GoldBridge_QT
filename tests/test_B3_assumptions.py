@@ -1,6 +1,7 @@
 """B3 — Assumptions block tests (synthetic Fundamentals, offline).
 
-Normal case: 3y averages match hand-computed means; base revenue = latest FY.
+Normal case: 3y averages match hand-computed means; base revenue = latest FY; horizon H = 10 with
+M = 3 high-growth years (config.DEFAULT_HORIZON, config.HIGH_GROWTH_YEARS; B5 growth path).
 Missing / failure cases: tax clamp, negative economics, missing line, hist CAGR n/a, overrides.
 Historical ROIC (hand-computed): IC = equity + debt − cash − ST inv.; equity FY2022..FY2025 = 60000, 64000,
 68000, 72000; debt 15000 = cash 15000, no ST investments → IC = equity. ROIC_y = EBIT_y (1 − t) / avg IC.
@@ -11,6 +12,7 @@ from datetime import date
 
 import pytest
 
+from rdcf import config
 from rdcf.blocks import assumptions
 from rdcf.models import (
     CompanyInfo, DataPoint, Fundamentals, MarketInputs, MissingDataError, NegativeEconomicsError,
@@ -73,7 +75,8 @@ def test_averages_normal_case():
     assert a.ebit_margin.source.source == "derived"
     assert "FY2023–FY2025" in a.ebit_margin.source.description
     assert set(a.yearly_ratios["ebit_margin"]) == {2023, 2024, 2025}   # extra FY2022 not in averages
-    assert a.terminal_growth.value == 0.025 and a.horizon == 5
+    assert a.terminal_growth.value == 0.025 and a.horizon == 10 and a.high_growth_years == 3
+    assert (a.horizon, a.high_growth_years) == (config.DEFAULT_HORIZON, config.HIGH_GROWTH_YEARS)
     assert a.hist_cagr_5y == pytest.approx((50000 / 30000) ** 0.2 - 1)
     assert a.flags == []
 

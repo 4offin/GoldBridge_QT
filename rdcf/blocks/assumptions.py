@@ -8,7 +8,8 @@ Inputs:    Fundamentals (B2) with N+1 fiscal years; averaging window N (I4); ter
            competitive advantage period cap_years (0–20, analyst slider; McKinsey continuing value in B5);
            optional analyst overrides {ebit_margin, tax_rate, da_pct, capex_pct, nwc_pct}.
 Outputs:   Assumptions — every value a DataPoint with SourceRef ("derived" or "analyst override"),
-           per-year ratios in yearly_ratios (for the Excel sheet, incl. "roic"), historical ROIC, cap_years, flags.
+           per-year ratios in yearly_ratios (for the Excel sheet, incl. "roic"), historical ROIC, cap_years, flags,
+           horizon = config.DEFAULT_HORIZON (10), high_growth_years = config.HIGH_GROWTH_YEARS (3) (B5 growth path).
 ROIC:      historical ROIC (SPEC B5 "Historical ROIC"): for each FY y in the window
            IC_y = equity_y + debt_y − cash_y − st_investments_y (FY end; st_investments missing → 0),
            NOPAT_y = EBIT_y × (1 − tax rate used by the model, after clamp/override),
@@ -194,6 +195,7 @@ def build(
     return Assumptions(
         averaging_years=averaging_years,
         horizon=config.DEFAULT_HORIZON,
+        high_growth_years=config.HIGH_GROWTH_YEARS,
         base_year=base_year,
         base_revenue=base_rev,
         ebit_margin=values["ebit_margin"],

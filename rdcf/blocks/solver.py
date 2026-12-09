@@ -1,24 +1,28 @@
 """B5 — DCF model and reverse solve for implied revenue growth.
 
 Purpose:   FCFF DCF (end-of-year discounting, McKinsey continuing value with a competitive advantage period)
-           and a bisection solve for the constant revenue growth g over the horizon that makes DCF EV equal to
-           market EV (market cap + debt − cash). Also builds the WACC × terminal-growth grid, the horizon grid and
+           and a bisection solve for the revenue growth g of years 1–M (then a linear fade to terminal growth by
+           year H) that makes DCF EV equal to market EV (market cap + debt − cash). Also builds the WACC × terminal-growth grid, the horizon grid and
            the market-implied years of growth at the historical CAGR (Mauboussin).
 Level:     1 Code (deterministic math, one right answer; no LLM).
 Inputs:    Assumptions (B3, incl. historical_roic and cap_years), WaccResult (B4).
 Outputs:   SolveResult (implied g, forecast rows, EV bridge, TV share, NOPAT_{H+1}, CAP term, grids,
            implied years at historical growth + note, iterations, flags).
-Model:     Rev_t = Rev_{t−1}(1+g); EBIT = Rev×m; NOPAT = EBIT(1−t); DA = Rev×da; Capex = Rev×capex;
+Model:     Growth path (H = horizon, default 10; M = high_growth_years, default 3): g_t = g for t ≤ M;
+           g_t = g − (g − g_T)(t − M)/(H − M) for M < t ≤ H (linear fade, g_H = g_T); H ≤ M → g_t = g (no fade).
+           Rev_t = Rev_{t−1}(1+g_t); EBIT = Rev×m; NOPAT = EBIT(1−t); DA = Rev×da; Capex = Rev×capex;
            ΔNWC = (Rev_t − Rev_{t−1})×nwc; FCFF = NOPAT + DA − Capex − ΔNWC; DF_t = 1/(1+WACC)^t;
            Terminal (McKinsey, user decision): NOPAT_{H+1} = NOPAT_H(1+g_T); K = g_T/ROIC;
            CV = NOPAT_{H+1}/WACC + K × NOPAT_{H+1} × N × (ROIC − WACC) / (WACC(1+WACC)),
            N = cap_years, ROIC = historical ROIC; N = 0 or ROIC n/a / ≤ 0 → CV = NOPAT_{H+1}/WACC exactly.
            EV = Σ PV(FCFF) + CV×DF_H. Horizon 0 → EV = CV built on NOPAT_0 = Rev_0 × m × (1 − t), DF = 1.
 Solve:     bisection on g ∈ [−0.5, 1.0]; stop when |DCF EV − target| < 0.01 ($mm) or 200 iterations.
-Implied years: g = hist CAGR fixed; EV(n) for n = 0..60; first n with EV(n) ≥ market EV, linear interpolation
+Implied years: g = hist CAGR fixed for all n years (no fade); EV(n) for n = 0..60; first n with EV(n) ≥ market EV, linear interpolation
            between n−1 and n. hist n/a → None; EV(0) ≥ market EV → 0; no crossing → None "> 60 years".
 Failure:   - SolveError if terminal growth ≥ WACC (main solve).
            - SolveError if DCF EV − target has no sign change on [−0.5, 1.0].
+           - Grids: WACC × g_T at the base H and M; horizon grid H ∈ {5, 7, 10, 15}, each with the same M and a
+             fade to g_T by year H.
            - Grid cells where g_T ≥ WACC or no bracket -> None (not an error). Grids keep the same N and the
              (fixed) historical ROIC; WACC varies per cell.
            - Flag if TV share > config.TV_SHARE_FLAG.
@@ -54,11 +58,12 @@ def dcf_ev(
     wacc: float,
     terminal_growth: float,
     horizon: int = config.DEFAULT_HORIZON,
+    high_growth_years: int = config.HIGH_GROWTH_YEARS,
     base_year: Optional[int] = None,
     cap_years: int = 0,
     historical_roic: Optional[float] = None,
 ) -> dict:
-    """DCF EV for constant revenue growth g.
+    """DCF EV for revenue growth g in years 1..high_growth_years, then a linear fade to terminal_growth by `horizon`.
 
     Returns {ev, sum_pv, tv, pv_tv, rows, nopat_terminal, cap_value, investment_rate}.
     The CAP term is 0 when cap_years = 0 or historical_roic is None / ≤ 0 (then tv = nopat_terminal / wacc).
@@ -70,8 +75,8 @@ def dcf_ev(
     sum_pv = 0.0
     nopat = base_revenue * ebit_margin * (1 - tax_rate)
     df = 1.0
-    for t in range(1, horizon + 1):
-        rev = prev * (1 + g)
+    for t, g_t in enumerate(growth_path(g, terminal_growth, horizon, high_growth_years), start=1):
+        rev = prev * (1 + g_t)
         ebit = rev * ebit_margin
         nopat = ebit * (1 - tax_rate)
         da = rev * da_pct
@@ -92,6 +97,18 @@ def dcf_ev(
     pv_tv = tv * df
     return {"ev": sum_pv + pv_tv, "sum_pv": sum_pv, "tv": tv, "pv_tv": pv_tv, "rows": rows,
             "nopat_terminal": nopat_terminal, "cap_value": cap_value, "investment_rate": k}
+
+
+def growth_path(g: float, terminal_growth: float, horizon: int,
+                high_growth_years: int = config.HIGH_GROWTH_YEARS) -> list[float]:
+    """Revenue growth g_t for t = 1..horizon (SPEC B5): g for t ≤ M, then linear fade to terminal_growth at t = H.
+
+    H ≤ M → constant g (no fade).
+    """
+    h, m = horizon, high_growth_years
+    if h <= m:
+        return [g] * max(h, 0)
+    return [g if t <= m else g - (g - terminal_growth) * (t - m) / (h - m) for t in range(1, h + 1)]
 
 
 def continuing_value(nopat_terminal: float, wacc: float, terminal_growth: float, cap_years: int,
@@ -137,7 +154,8 @@ def _model_kwargs(a: Assumptions, wacc: float, terminal_growth: float, horizon: 
     return dict(
         base_revenue=a.base_revenue.value, ebit_margin=a.ebit_margin.value, tax_rate=a.tax_rate.value,
         da_pct=a.da_pct.value, capex_pct=a.capex_pct.value, nwc_pct=a.nwc_pct.value,
-        wacc=wacc, terminal_growth=terminal_growth, horizon=horizon, base_year=a.base_year,
+        wacc=wacc, terminal_growth=terminal_growth, horizon=horizon, high_growth_years=a.high_growth_years,
+        base_year=a.base_year,
         cap_years=a.cap_years,
         historical_roic=None if a.historical_roic is None else a.historical_roic.value,
     )
@@ -203,17 +221,18 @@ def implied_years(target_ev: float, hist_growth: Optional[float], max_years: int
                   **model_kwargs) -> tuple[Optional[float], str]:
     """Market-implied years of growth at the historical CAGR (Mauboussin). Returns (years or None, note).
 
-    EV(n) = dcf_ev(hist_growth, horizon=n) for n = 0..max_years (same terminal rule after year n);
+    EV(n) = dcf_ev(hist_growth, horizon=n) with constant growth for all n years (no fade) for n = 0..max_years
+    (same terminal rule after year n);
     first n with EV(n) ≥ target → n − 1 + (target − EV(n−1)) / (EV(n) − EV(n−1)).
     """
     if hist_growth is None:
         return None, "historical growth n/a"
-    kw = {k: v for k, v in model_kwargs.items() if k != "horizon"}
-    prev = dcf_ev(hist_growth, horizon=0, **kw)["ev"]
+    kw = {k: v for k, v in model_kwargs.items() if k not in ("horizon", "high_growth_years")}
+    prev = dcf_ev(hist_growth, horizon=0, high_growth_years=0, **kw)["ev"]
     if prev >= target_ev:
         return 0.0, "price covered without growth"
     for n in range(1, max_years + 1):
-        ev = dcf_ev(hist_growth, horizon=n, **kw)["ev"]
+        ev = dcf_ev(hist_growth, horizon=n, high_growth_years=n, **kw)["ev"]   # H ≤ M: no fade
         if ev >= target_ev:
             years = n - 1 + (target_ev - prev) / (ev - prev)
             return years, (f"{years:.1f} years of revenue growth at the historical {hist_growth:.1%} per year "

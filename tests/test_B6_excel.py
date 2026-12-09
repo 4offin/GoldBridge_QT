@@ -6,6 +6,8 @@ forecast = SolveResult.forecast. Failure criterion: any of these off, a formula 
 a solver result hard-coded where a formula belongs, or a data point missing from the Sources sheet.
 Cases: normal (prototype numbers), analyst override (tax), clamped tax, missing data (no 5y-ago revenue,
 no ST investments), CAP years 10, historical ROIC n/a.
+Growth path (SPEC B5): 10 forecast columns; row "Revenue growth" = implied growth in years 1–3 and the live fade
+g − (g − g_T)(t − M)/(H − M) in years 4–10, with M = 3 and H = 10 as labelled blue cells ("model setting").
 Terminal value (McKinsey): CV = NOPAT_{H+1}/WACC + K × NOPAT_{H+1} × N × (ROIC − WACC)/(WACC(1+WACC)), K = g_T/ROIC;
 CAP 0 → CV = NOPAT_{H+1}/WACC.
 """
@@ -39,7 +41,7 @@ def base(tmp_path):
 
 def test_normal_case_matches_solver(base):
     run, wb, ws, n, ev = base
-    assert abs(run.solve.implied_growth - 0.14587) < 5e-4
+    assert abs(run.solve.implied_growth - 0.11867) < 5e-4          # prototype, H = 10, M = 3 fade
     assert abs(run.wacc.wacc - 0.0876) < 5e-4
     assert abs(run.wacc.levered_beta - 1.10) < 1e-9
     assert ws[n["ImpliedGrowth"]].value == pytest.approx(run.solve.implied_growth, rel=1e-14)  # xml float round-trip
@@ -61,20 +63,71 @@ def test_normal_case_matches_solver(base):
     assert wb.sheetnames == [MODEL_SHEET, "Sensitivity", "Sources", "Run log"]
 
 
-def test_forecast_rows_match_solver(base):
-    run, wb, ws, n, ev = base
-    # locate forecast: the revenue row is the one whose t=1 cell references the implied growth cell
+def _growth_cells(ws, n):
+    """The 'Revenue growth' forecast row: every cell referencing the implied growth cell (absolute ref)."""
     g = n["ImpliedGrowth"]
     abs_g = f"${g[0]}${g[1:]}"
-    rev_cells = [c for row in ws.iter_rows() for c in row if isinstance(c.value, str) and abs_g in c.value]
-    assert len(rev_cells) == run.assumptions.horizon
-    row = rev_cells[0].row
-    for c, fr in zip(rev_cells, run.solve.forecast):
-        assert ev.value(c.coordinate) == pytest.approx(fr.revenue, rel=1e-12)
+    return [c for row in ws.iter_rows() for c in row if isinstance(c.value, str) and abs_g in c.value]
+
+
+def test_forecast_rows_match_solver(base):
+    run, wb, ws, n, ev = base
+    growth = _growth_cells(ws, n)
+    assert len(growth) == run.assumptions.horizon == 10
+    row = growth[0].row
+    assert {c.row for c in growth} == {row}
+    assert ws[f"A{row}"].value.startswith("Revenue growth")
+    prev = run.assumptions.base_revenue.value
+    for c, fr in zip(growth, run.solve.forecast):
         col = c.column_letter
-        assert ev.value(f"{col}{row + 6}") == pytest.approx(fr.fcff, rel=1e-9)
-        assert ev.value(f"{col}{row + 7}") == pytest.approx(fr.discount_factor, rel=1e-12)
-        assert ev.value(f"{col}{row + 8}") == pytest.approx(fr.pv_fcff, rel=1e-9)
+        assert ev.value(c.coordinate) == pytest.approx(fr.revenue / prev - 1, rel=1e-9)
+        assert ev.value(f"{col}{row + 1}") == pytest.approx(fr.revenue, rel=1e-12)
+        assert ev.value(f"{col}{row + 7}") == pytest.approx(fr.fcff, rel=1e-9)
+        assert ev.value(f"{col}{row + 8}") == pytest.approx(fr.discount_factor, rel=1e-12)
+        assert ev.value(f"{col}{row + 9}") == pytest.approx(fr.pv_fcff, rel=1e-9)
+        prev = fr.revenue
+    # sums / PV over 10 years; terminal section on year-10 NOPAT
+    assert ev.value(n["SumPV"]) == pytest.approx(sum(fr.pv_fcff for fr in run.solve.forecast), rel=1e-9)
+    last = growth[-1].column_letter
+    assert ws[n["NOPATTerminal"]].value.startswith(f"={last}{row + 3}*")
+    assert ev.value(n["NOPATTerminal"]) == pytest.approx(run.solve.forecast[9].nopat * 1.025, rel=1e-12)
+
+
+def test_growth_row_formulas(base):
+    """Years 1–3 = implied growth cell; years 4–10 = live linear fade to TerminalGrowth via the M and H cells."""
+    run, wb, ws, n, ev = base
+    a = run.assumptions
+    ab = lambda ref: f"${ref[0]}${ref[1:]}"
+    g, gt, m, h = (ab(n[k]) for k in ("ImpliedGrowth", "TerminalGrowth", "HighGrowthYears", "Horizon"))
+    growth = _growth_cells(ws, n)
+    t_row = growth[0].row - 1
+    assert ws[f"A{t_row}"].value == "Year t"
+    for i, c in enumerate(growth, start=1):
+        col = c.column_letter
+        assert ws[f"{col}{t_row}"].value == i
+        if i <= 3:
+            assert c.value == f"={g}"
+        else:
+            assert c.value == f"={g}-({g}-{gt})*({col}{t_row}-{m})/({h}-{m})"
+    vals = [ev.value(c.coordinate) for c in growth]
+    gi, gT = run.solve.implied_growth, a.terminal_growth.value
+    assert vals[:3] == pytest.approx([gi] * 3, rel=1e-15)
+    assert vals[9] == pytest.approx(gT, rel=1e-12)
+    assert [vals[t - 1] for t in range(4, 11)] == pytest.approx([gi - (gi - gT) * (t - 3) / 7 for t in range(4, 11)],
+                                                                 rel=1e-12)
+    # M and H: labelled blue cells, source "model setting"
+    for nm, v, label in (("HighGrowthYears", 3, "(M)"), ("Horizon", 10, "(H)")):
+        c = ws[n[nm]]
+        assert c.value == v and c.font.color.rgb == "000000FF"
+        assert label in ws[f"A{c.row}"].value
+        assert "model setting" in _row_text(ws, c.row)
+    lbl = ws[f"A{ws[n['ImpliedGrowth']].row}"].value
+    assert lbl.startswith("Implied revenue growth, years 1–3, then linear fade to terminal growth by year 10")
+    # live: changing terminal growth moves years 4–10 only, and the fade still ends at the new g_T
+    ws[n["TerminalGrowth"]].value = 0.03
+    ev2 = Evaluator(ws)
+    v2 = [ev2.value(c.coordinate) for c in growth]
+    assert v2[:3] == vals[:3] and v2[9] == pytest.approx(0.03, rel=1e-12) and v2[5] != vals[5]
 
 
 def test_every_formula_references_existing_nonempty_cells(base):

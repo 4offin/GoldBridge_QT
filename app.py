@@ -47,7 +47,8 @@ st.markdown("""
 """, unsafe_allow_html=True)
 
 st.title("Reverse DCF")
-st.caption("What revenue growth over the next 5 years does today's share price imply? "
+st.caption("What revenue growth does today's share price imply? Model: that growth for 3 years, then a linear fade "
+           "to terminal growth by year 10. "
            "US 10-K filers, non-financial. The tool prepares numbers; the judgment stays with the analyst.")
 
 ss = st.session_state
@@ -150,7 +151,7 @@ with col1:
         disabled=hroic is None,
         help=(f"Historical ROIC ({prep.averaging_years}y avg, SEC): {hroic.value:.1%}. " if hroic is not None else
               "Historical ROIC n/a (equity not reported or invested capital ≤ 0): slider disabled. ")
-             + "After year 5 the company keeps earning this ROIC on new investment for N years, then returns fall "
+             + "After year 10 the company keeps earning this ROIC on new investment for N years, then returns fall "
                "to WACC (McKinsey continuing value with a competitive advantage period). 0 = current model.")
 with col2:
     st.markdown("**Discount rate inputs**")
@@ -212,14 +213,16 @@ if res:
     r, xlsx, log = res
     s, w, a = r.solve, r.wacc, r.assumptions
     m1, m2, m5, m3, m4 = st.container(key="metrics").columns(5)
-    m1.metric(f"Implied revenue growth, FY{a.base_year + 1}–FY{a.base_year + a.horizon}", f"{s.implied_growth:.1%}")
+    m1.metric(f"Implied revenue growth, FY{a.base_year + 1}–FY{a.base_year + a.high_growth_years}", f"{s.implied_growth:.1%}",
+              help=f"Growth for the first {a.high_growth_years} years; then it fades linearly to "
+                   f"{a.terminal_growth.value:.1%} by FY{a.base_year + a.horizon}.")
     m2.metric("Historical growth, last 5 years", f"{a.hist_cagr_5y:.1%}" if a.hist_cagr_5y is not None else "n/a",
               delta=f"{(s.implied_growth - a.hist_cagr_5y) * 100:+.1f} pp gap" if a.hist_cagr_5y is not None else None,
               delta_color="off")
     m3.metric("WACC", f"{w.wacc:.2%}", help=f"Ke {w.cost_of_equity:.2%} (β {w.levered_beta:.2f}), "
               f"Kd after tax {w.kd_aftertax:.2%}" if w.kd_aftertax is not None else f"Ke {w.cost_of_equity:.2%}")
     m4.metric("Value from terminal value", f"{s.tv_share:.0%}",
-              help="Share of the DCF value that comes from the years after the 5-year forecast.")
+              help="Share of the DCF value that comes from the years after the 10-year forecast.")
     m5.metric("Years of historical growth priced in",
               f"{s.implied_years_at_hist:.1f} yrs" if s.implied_years_at_hist is not None else "n/a",
               help="How many years the company must keep growing at its last-5-year rate for the DCF to equal "
@@ -239,7 +242,10 @@ if res:
     fc = fc.rename(index=fc_labels)
     fc_fmt = fc.apply(lambda row: row.map(lambda v: f"{v:.3f}" if row.name == "Discount factor" else f"{v:,.0f}"),
                       axis=1)
-    st.dataframe(fc_fmt, use_container_width=True)
+    revs = [a.base_revenue.value] + [row.revenue for row in s.forecast]
+    growth_row = pd.DataFrame([[f"{revs[i + 1] / revs[i] - 1:.1%}" for i in range(len(s.forecast))]],
+                              index=["Revenue growth"], columns=fc_fmt.columns)
+    st.dataframe(pd.concat([growth_row, fc_fmt]), use_container_width=True)
     g1, g2 = st.columns(2)
     with g1:
         st.markdown("**Implied growth by WACC × terminal g**")
@@ -249,7 +255,7 @@ if res:
                                   index=[f"WACC {x:.2%}" for x in grid["wacc"]],
                                   columns=[f"g {x:.1%}" for x in grid["g"]]), use_container_width=True)
     with g2:
-        st.markdown("**Implied growth by horizon**")
+        st.markdown("**Implied growth by horizon (3 years, then fade)**")
         st.write("")
         st.dataframe(pd.DataFrame([{"Years": h["horizon"],
                                     "Implied growth": f"{h['implied_growth']:.1%}" if h["implied_growth"] is not None else "n/a",

@@ -9,15 +9,20 @@ Inputs:    RunResult (models.py) — fundamentals (B2), market inputs (T2–T4),
 Outputs:   .xlsx at `path` with sheets
              1 "Reverse DCF"  sections 1 Market · 2 Historicals + averages (incl. yearly ROIC) · 3 WACC ·
                               4 Terminal period (growth, historical ROIC, CAP years, K, NOPAT_{H+1}, McKinsey CV) ·
-                              5 Implied growth (the answer) + years of historical growth priced in ·
-                              6 Forecast · 7 Check. Flags under the title.
+                              5 Implied growth (the answer: years 1–M) + growth-path settings M and H +
+                                years of historical growth priced in ·
+                              6 Forecast (row "Revenue growth": years 1–M = implied growth, years M+1..H = live
+                                linear-fade formulas to terminal growth) · 7 Check. Flags under the title.
              2 "Sensitivity"  WACC × terminal-growth grid and horizon table (B5 values, not formulas).
              3 "Sources"      one row per DataPoint used + Conflicts table (both sides with filings).
              4 "Run log"      run id, timestamps, tool version, inputs, retrievals, flags.
            Colours: yellow fill = analyst-adjustable input; blue font = sourced number or solver result;
            black = formula. Arial everywhere. Every hard-coded sourced number has a short Source text.
            Workbook defined names point to the key cells (ImpliedGrowth, Difference, WACC, TVShare,
-           HistoricalROIC, CAPYears, InvestmentRateK, NOPATTerminal, CAPValue, TerminalValue, ImpliedYears, …).
+           HistoricalROIC, CAPYears, InvestmentRateK, NOPATTerminal, CAPValue, TerminalValue, ImpliedYears,
+           HighGrowthYears, Horizon, …).
+Growth:    SPEC B5: g_t = g (t ≤ M), g_t = g − (g − g_T)(t − M)/(H − M) (M < t ≤ H); M = Assumptions.high_growth_years,
+           H = Assumptions.horizon, written as labelled blue cells (source "model setting"). H ≤ M → all years = g.
 Terminal:  McKinsey continuing value (user decision): NOPAT_{H+1} = NOPAT_H × (1 + g_T); K = g_T / ROIC;
            CV = NOPAT_{H+1}/WACC + K × NOPAT_{H+1} × N × (ROIC − WACC) / (WACC × (1 + WACC)), N = CAP years
            (yellow input), ROIC = historical ROIC from B3 (blue value; "n/a" → K = 0, CV = NOPAT_{H+1}/WACC).
@@ -47,6 +52,7 @@ from openpyxl.utils import get_column_letter
 from openpyxl.workbook.defined_name import DefinedName
 
 from rdcf import config
+from rdcf.blocks import solver as b5
 from rdcf.models import DataPoint, RunResult
 
 COMPONENT_ID = "B6"
@@ -510,9 +516,23 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     r += 1
     g_row = r
     base_fy = a.base_year
-    put(f"A{r}", f"Revenue growth per year, FY{base_fy + 1}–FY{base_fy + h}", BOLD)
+    mh = a.high_growth_years
+    if h > mh:
+        g_label = (f"Implied revenue growth, years 1–{mh}, then linear fade to terminal growth by year {h} "
+                   f"(FY{base_fy + 1}–FY{base_fy + mh})")
+    else:
+        g_label = f"Implied revenue growth per year, years 1–{h} (FY{base_fy + 1}–FY{base_fy + h}), no fade"
+    put(f"A{r}", g_label, BOLD)
     g_r = f"C{r}"; names["ImpliedGrowth"] = g_r
     r += 1
+    put(f"A{r}", "High-growth years at the implied growth (M)")
+    put(f"C{r}", mh, BLUE, "0", border=BOX)
+    src(r, "model setting (SPEC B5): years 1–M grow at the implied rate")
+    m_r = f"C{r}"; names["HighGrowthYears"] = m_r; r += 1
+    put(f"A{r}", "Forecast horizon, years (H)")
+    put(f"C{r}", h, BLUE, "0", border=BOX)
+    src(r, "model setting (SPEC B5): growth fades linearly from year M+1 to terminal growth in year H")
+    hz_r = f"C{r}"; names["Horizon"] = hz_r; r += 1
     put(f"A{r}", "Historical revenue growth per year (5-year CAGR)")
     rev_base_hist = f"{yc[-1]}{rows['revenue']}" if years and years[-1] == base_fy else None
     if rev5_r and rev_base_hist:
@@ -551,8 +571,11 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
     for i, c in enumerate(fc):
         put(f"{c}{r}", i, FONT, "0")
     r += 1
-    R = {k: t_row + 1 + i for i, k in enumerate(["rev", "ebit", "nopat", "da", "capex", "dnwc", "fcff", "df", "pv"])}
-    labels = {"rev": "Revenue", "ebit": "EBIT = revenue × margin", "nopat": "NOPAT = EBIT × (1 − tax)",
+    R = {k: t_row + 1 + i for i, k in enumerate(["growth", "rev", "ebit", "nopat", "da", "capex", "dnwc", "fcff",
+                                                  "df", "pv"])}
+    labels = {"growth": f"Revenue growth (years 1–{min(mh, h)} implied; then linear fade to terminal growth by year {h})"
+                        if h > mh else "Revenue growth (implied, all years)",
+              "rev": "Revenue", "ebit": "EBIT = revenue × margin", "nopat": "NOPAT = EBIT × (1 − tax)",
               "da": "+ D&A", "capex": "− Capex", "dnwc": "− Increase in working capital",
               "fcff": "FCFF", "df": "Discount factor = 1 / (1 + WACC)^t", "pv": "PV of FCFF"}
     for k, row in R.items():
@@ -568,10 +591,15 @@ def _model_sheet(ws, run: RunResult, names: dict[str, str]) -> None:
         return f"${c}${ref[len(c):]}"
 
     g_abs = ab(g_r)
+    gt_abs, m_abs, h_abs = ab(gt_r), ab(m_r), ab(hz_r)
 
     for i in range(1, h + 1):
         c, p = fc[i], fc[i - 1]
-        put(f"{c}{R['rev']}", f"={p}{R['rev']}*(1+{g_abs})", BOLD, USD)
+        if i <= mh or h <= mh:
+            put(f"{c}{R['growth']}", f"={g_abs}", FONT, PCT)
+        else:
+            put(f"{c}{R['growth']}", f"={g_abs}-({g_abs}-{gt_abs})*({c}{t_row}-{m_abs})/({h_abs}-{m_abs})", FONT, PCT)
+        put(f"{c}{R['rev']}", f"={p}{R['rev']}*(1+{c}{R['growth']})", BOLD, USD)
         put(f"{c}{R['ebit']}", f"={c}{R['rev']}*{ab(used['ebit_margin'])}", FONT, USD)
         put(f"{c}{R['nopat']}", f"={c}{R['ebit']}*(1-{ab(used['tax_rate'])})", FONT, USD)
         put(f"{c}{R['da']}", f"={c}{R['rev']}*{ab(used['da_pct'])}", FONT, USD)
@@ -671,7 +699,9 @@ def _sensitivity_sheet(ws, run: RunResult) -> None:
     sr, a = run.solve, run.assumptions
     put("A1", "Sensitivity of the implied revenue growth", TITLE)
     put("A2", "Values computed by the tool (B5) with the same model as sheet 'Reverse DCF' (bisection solve for each cell); "
-              "they are values, not live formulas. 'n/a' = terminal growth ≥ WACC or no solution in [−50%, 100%].", SUB)
+              "they are values, not live formulas. 'n/a' = terminal growth ≥ WACC or no solution in "
+              f"[{b5.G_LOW:.0%}, {b5.G_HIGH:.0%}]. Growth path in every cell: implied growth for years 1–"
+              f"{a.high_growth_years}, then linear fade to terminal growth by the last forecast year.", SUB)
     roic_txt = (f"Continuing value: CAP {a.cap_years} years"
                 + (f", historical ROIC {a.historical_roic.value:.2%} fixed in every cell (WACC varies by row)."
                    if a.historical_roic is not None and a.cap_years else " (CV = NOPAT / WACC of each row)."))
@@ -693,9 +723,11 @@ def _sensitivity_sheet(ws, run: RunResult) -> None:
                 BASE if base else None, BOX)
     r = 7 + len(waccs) + 2
 
-    put(f"A{r}", "Implied growth by forecast horizon (base WACC and terminal growth)", BOLD)
+    put(f"A{r}", f"Implied growth by forecast horizon H (base WACC and terminal growth; {a.high_growth_years} years "
+                 f"at the implied growth, then linear fade to terminal growth by year H)", BOLD)
     r += 1
-    for j, hdr in enumerate(["Horizon (years)", "Implied growth per year", "Final-year revenue ($mm)", "TV share of DCF EV"]):
+    for j, hdr in enumerate(["Horizon H (years)", f"Implied growth, years 1–{a.high_growth_years}",
+                             "Final-year revenue ($mm)", "TV share of DCF EV"]):
         put(f"{_col(1 + j)}{r}", hdr, HDR, fill=HEADER)
     r += 1
     for row in sr.horizon_grid:
@@ -794,14 +826,16 @@ def _runlog_sheet(ws, run: RunResult) -> None:
         ("SIC", f"{co.sic} {co.sic_description}", None), ("Fiscal year end (MMDD)", co.fiscal_year_end, None),
         ("Valuation date (I2)", m.valuation_date.isoformat(), None),
         ("Share price (I3)", m.price.value, USD_SH), ("Averaging window, years (I4)", a.averaging_years, "0"),
-        ("Horizon, years", a.horizon, "0"), ("Terminal growth (I5)", a.terminal_growth.value, PCT2),
+        ("Horizon, years (H)", a.horizon, "0"), ("High-growth years (M), then linear fade to terminal growth",
+                                                 a.high_growth_years, "0"),
+        ("Terminal growth (I5)", a.terminal_growth.value, PCT2),
         ("Historical ROIC (B3)", "n/a" if a.historical_roic is None else a.historical_roic.value,
          None if a.historical_roic is None else PCT2),
         ("Competitive advantage period, years", a.cap_years, "0"),
         ("Industry (I6)", f"{m.industry} ({m.industry_firms} firms)", None),
         ("Risk-free rate (I8)", m.rf.value, PCT2), ("Equity risk premium (I8)", m.erp.value, PCT2),
         ("Unlevered beta (I8)", m.unlevered_beta.value, BETA_FMT),
-        ("Implied growth (B5)", run.solve.implied_growth, PCT2), ("Solver iterations", run.solve.iterations, "0"),
+        (f"Implied growth, years 1–{a.high_growth_years} (B5)", run.solve.implied_growth, PCT2), ("Solver iterations", run.solve.iterations, "0"),
         ("Years of historical growth priced in (B5)",
          run.solve.implied_years_note if run.solve.implied_years_at_hist is None else run.solve.implied_years_at_hist,
          None if run.solve.implied_years_at_hist is None else "0.0"),

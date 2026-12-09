@@ -8,6 +8,7 @@ C4 conflicting restatements: covered at block level in test_B2_fundamentals.py (
                that conflicts, if any, reach the Excel Sources sheet without breaking the run
 C5 out of scope JPM (bank), ZZZZQ (unknown ticker), terminal g >= WACC  -> clear error
 C6 edge        GOOGL (two share classes, Damodaran ticker match), analyst overrides recorded
+Growth path (C1): 10 forecast years, implied g for years 1–3, then linear fade to terminal growth by year 10.
 """
 from __future__ import annotations
 
@@ -60,6 +61,15 @@ def test_C1_msft(offline):
     assert r.market.industry == "Software (System & Application)"
     assert abs(r.solve.difference) < 0.01
     assert -0.5 < r.solve.implied_growth < 1.0
+    # growth path (SPEC B5): 10 forecast years, g in years 1–3, linear fade to terminal growth by year 10
+    a, s = r.assumptions, r.solve
+    assert (a.horizon, a.high_growth_years) == (10, 3) and len(s.forecast) == 10
+    revs = [a.base_revenue.value] + [x.revenue for x in s.forecast]
+    growth = [revs[i + 1] / revs[i] - 1 for i in range(10)]
+    assert growth[:3] == pytest.approx([s.implied_growth] * 3, rel=1e-9)
+    assert growth[9] == pytest.approx(a.terminal_growth.value, rel=1e-9)
+    assert [h["horizon"] for h in s.horizon_grid] == [5, 7, 10, 15]
+    assert s.horizon_grid[2]["implied_growth"] == pytest.approx(s.implied_growth)
     assert xlsx.exists() and log.exists()
     wb = openpyxl.load_workbook(xlsx)
     assert {"Reverse DCF", "Sensitivity", "Sources", "Run log"} <= set(wb.sheetnames)

@@ -113,7 +113,6 @@ class MarketInputs:
 class Assumptions:
     averaging_years: int
     horizon: int                      # 10 (explicit forecast years)
-    high_growth_years: int = 3        # years at the solved growth g, then linear fade to g_T by `horizon`
     base_year: int
     base_revenue: DataPoint
     ebit_margin: DataPoint
@@ -131,6 +130,7 @@ class Assumptions:
     # Competitive advantage period after year H (McKinsey continuing value): years the company keeps earning
     # historical_roic on new investment. 0 = returns fall to WACC right after year H (TV = NOPAT_{H+1} / WACC).
     cap_years: int = 0
+    high_growth_years: int = 3        # years at the solved growth g, then linear fade to g_T by `horizon`
 
 
 @dataclass
