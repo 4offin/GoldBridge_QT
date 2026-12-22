@@ -1,8 +1,4 @@
-.venv/
-.cache/
-outputs/
-runs/
+.DS_Store
 __pycache__/
 *.pyc
-.pytest_cache/
-.DS_Store
+~$*
